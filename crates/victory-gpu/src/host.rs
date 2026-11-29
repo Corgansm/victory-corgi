@@ -4651,9 +4651,13 @@ impl Host {
             }
             None => 0,
         };
+        #[cfg(feature = "diagnostics")]
+        let mut since = std::time::Instant::now();
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        #[cfg(feature = "diagnostics")]
+        card_lap(&mut since, 3);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -4680,6 +4684,8 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        #[cfg(feature = "diagnostics")]
+        card_lap(&mut since, 4);
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -4777,6 +4783,8 @@ impl Host {
             }
             used.push((false, sync));
         }
+        #[cfg(feature = "diagnostics")]
+        card_lap(&mut since, 5);
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
@@ -4885,6 +4893,8 @@ impl Host {
             plan.lists.push((true, check));
         }
         work.out += 1;
+        #[cfg(feature = "diagnostics")]
+        card_lap(&mut since, 6);
         Some(plan)
     }
 
@@ -6180,6 +6190,8 @@ impl Host {
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
+        #[cfg(feature = "diagnostics")]
+        let mut card_since = std::time::Instant::now();
         let flown = late && relay();
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
@@ -6188,17 +6200,27 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        #[cfg(feature = "diagnostics")]
+        card_lap(&mut card_since, 0);
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
+        #[cfg(feature = "diagnostics")]
+        card_lap(&mut card_since, 1);
         let declared = declared_writes(runs);
+        #[cfg(feature = "diagnostics")]
+        card_lap(&mut card_since, 2);
         let card = self.card_before(&declared, &picked, flown);
+        #[cfg(feature = "diagnostics")]
+        let mut card_since = std::time::Instant::now();
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        #[cfg(feature = "diagnostics")]
+        card_lap(&mut card_since, 7);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -8050,6 +8072,31 @@ static STEP_SPLIT: [std::sync::atomic::AtomicU64; 14] = [const { std::sync::atom
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Diagnostics: nanoseconds of [`HostList::refresh_front`]'s parts (the spans
+/// gathered, asked about ahead, refreshed on the threads, the asking ahead
+/// released) and its flushes with more than its few spans (filtered on the
+/// threads); then, summed over the threads, nanoseconds finding spans known
+/// to copy nothing, nanoseconds of the others' updates and their count, and
+/// nanoseconds of textures.
+#[cfg(feature = "diagnostics")]
+static FRONT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// Diagnostics: nanoseconds of the copies in the card's memory, the
+/// submitting thread's part ([`SPLIT`] 4): the flights settled first, the
+/// picked ranges declared and noted written, the declared writes gathered,
+/// then of [`Host::card_before`] what changed found, what is sent taken, the
+/// list recorded and sent, the rest; and at the end the placed sends noted.
+#[cfg(feature = "diagnostics")]
+static CARD_SPLIT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Adds the nanoseconds since `since` to [`CARD_SPLIT`] `i`, and restarts it.
+#[cfg(feature = "diagnostics")]
+fn card_lap(since: &mut std::time::Instant, i: usize) {
+    let now = std::time::Instant::now();
+    CARD_SPLIT[i].fetch_add((now - *since).as_nanos() as u64, Ordering::Relaxed);
+    *since = now;
+}
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -8084,6 +8131,24 @@ fn split_line(frames: f64) {
              the fills {:.2}, the last refreshes {:.2}",
             k[0] / 1e6, k[1] / 1e6, k[2] / 1e6, k[3] / 1e6, k[4] / 1e6, k[5] / 1e6, k[6] / 1e6, k[7] / 1e6, k[8],
             k[9] / 1e6, k[13] / 1e6, k[10] / 1e6, k[11] / 1e6, k[12] / 1e6
+        );
+    }
+    {
+        let r: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "refreshes in front per frame, ms: {:.2} gathering the spans, {:.2} asking ahead, {:.2} on the threads, \
+             {:.2} releasing the asking ahead; {:.0} flushes with their spans filtered on the threads; summed over \
+             the threads: {:.2} finding spans known to copy nothing, {:.2} updating {:.0} others, {:.2} textures",
+            r[0] / 1e6, r[1] / 1e6, r[2] / 1e6, r[3] / 1e6, r[4], r[5] / 1e6, r[6] / 1e6, r[7], r[8] / 1e6
+        );
+    }
+    {
+        let c: Vec<f64> = CARD_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+        tracing::info!(
+            "copies in the card's memory per frame, the submitting thread, ms: {:.2} settling flights, {:.2} declaring picked ranges, \
+             {:.2} gathering declared writes; then {:.2} finding what changed, {:.2} taking what is sent, {:.2} recording and \
+             sending the list, {:.2} the rest (the compare after the lists); {:.2} noting the placed sends",
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
         );
     }
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
@@ -8539,6 +8604,8 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        #[cfg(feature = "diagnostics")]
+        let gathering = std::time::Instant::now();
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut due = Vec::new();
         let mut touches = Vec::new();
@@ -8588,6 +8655,10 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         let many = spans.len() > FEW;
+        #[cfg(feature = "diagnostics")]
+        if many {
+            FRONT[4].fetch_add(1, Ordering::Relaxed);
+        }
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
@@ -8596,29 +8667,58 @@ impl Batch {
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1;
+        #[cfg(feature = "diagnostics")]
+        let asking = {
+            FRONT[0].fetch_add(gathering.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            std::time::Instant::now()
+        };
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let wide = {
+            FRONT[1].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            std::time::Instant::now()
+        };
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
+            #[cfg(feature = "diagnostics")]
+            let began = std::time::Instant::now();
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
+                #[cfg(feature = "diagnostics")]
+                FRONT[8].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 return;
             };
             let (shadow, from, to) = &spans[i];
             if many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                {
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    FRONT[5].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                }
                 return;
             }
             Self::update(shadow, *from, *to);
+            #[cfg(feature = "diagnostics")]
+            {
+                FRONT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                FRONT[7].fetch_add(1, Ordering::Relaxed);
+            }
         });
+        #[cfg(feature = "diagnostics")]
+        let releasing = {
+            FRONT[2].fetch_add(wide.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            std::time::Instant::now()
+        };
         if ahead {
             crate::watch::ask_ahead_done();
         }
+        #[cfg(feature = "diagnostics")]
+        FRONT[3].fetch_add(releasing.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();

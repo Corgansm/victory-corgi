@@ -1827,6 +1827,8 @@ mod cold {
             return;
         }
         let frame = crate::frame::current();
+        #[cfg(feature = "diagnostics")]
+        check::look(frame);
         let due: Vec<usize> = {
             let pieces = PIECES.lock().unwrap_or_else(|e| e.into_inner());
             let Some(pieces) = pieces.as_ref() else {
@@ -1881,6 +1883,8 @@ mod cold {
             }
             MADE.fetch_add(PIECE as u64, Relaxed);
             NOW.fetch_add(PIECE as u64, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            check::made(piece);
             // What was written before the protection, from the last asking
             // on: noted as any asking's answer, with the range still held.
             // (The cold blocks themselves are what is asked: not yet left out,
@@ -1893,6 +1897,163 @@ mod cold {
                 for (page, parts) in written {
                     j.note(page, parts, now);
                 }
+            }
+        }
+    }
+    /// `VICTORY_COLD_CHECK=1`: that cold memory stays as it was. A piece's
+    /// bytes are digested when it is made cold, and digested again, a few
+    /// pieces at a look, while every block of it stays cold. A write lands
+    /// only after the guard that took it clears the block's cold bit
+    /// ([`opened`] runs before the block is made writable), so a piece still
+    /// cold after a digest that differs was written past the guards.
+    #[cfg(feature = "diagnostics")]
+    mod check {
+        use super::{BLOCK, PIECE, is_cold};
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        /// Pieces digested again at one look, at most (some 0.3 ms each).
+        const LOOK: usize = 4;
+        /// Frames between two lines in the log.
+        const LINE_FRAMES: u64 = 600;
+        /// Pieces written past the guards that are named in the log, at most.
+        const NAMED: u64 = 32;
+
+        struct State {
+            /// By piece: the digest taken when it was made cold.
+            digests: BTreeMap<usize, u64>,
+            /// The piece after which the next look starts.
+            cursor: usize,
+            /// The frame of the last line.
+            line: u64,
+            buffer: Vec<u8>,
+        }
+
+        static STATE: Mutex<Option<State>> = Mutex::new(None);
+        /// Since the start: pieces digested again, those found changed while
+        /// cold, those no longer cold when looked at, those unreadable.
+        static CHECKED: AtomicU64 = AtomicU64::new(0);
+        static CHANGED: AtomicU64 = AtomicU64::new(0);
+        static WARMED: AtomicU64 = AtomicU64::new(0);
+        static UNREADABLE: AtomicU64 = AtomicU64::new(0);
+
+        fn on() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| std::env::var_os("VICTORY_COLD_CHECK").is_some_and(|v| v == "1"))
+        }
+
+        fn all_cold(piece: usize) -> bool {
+            (piece * PIECE..(piece + 1) * PIECE).all(is_cold)
+        }
+
+        /// The piece's bytes digested, or `None` if a page of it cannot be
+        /// read (freed under us). Read through the kernel, which reports a
+        /// missing page instead of faulting.
+        fn digest(piece: usize, buffer: &mut Vec<u8>) -> Option<u64> {
+            use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let len = PIECE * BLOCK;
+            buffer.resize(len, 0);
+            let mut done = 0;
+            // SAFETY: the destination is our buffer of `len` bytes; the kernel
+            // checks the source.
+            let ok = unsafe {
+                ReadProcessMemory(GetCurrentProcess(), (piece * PIECE * BLOCK) as *const _, buffer.as_mut_ptr().cast(), len, &mut done)
+            } != 0;
+            if !ok || done != len {
+                return None;
+            }
+            // FNV-1a over words: enough to tell bytes apart, fast enough.
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for word in buffer.chunks_exact(8) {
+                h ^= u64::from_le_bytes(word.try_into().unwrap());
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            Some(h)
+        }
+
+        /// The piece was just made cold.
+        pub(super) fn made(piece: usize) {
+            if !on() {
+                return;
+            }
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let state = state.get_or_insert_with(|| State { digests: BTreeMap::new(), cursor: 0, line: 0, buffer: Vec::new() });
+            let mut buffer = std::mem::take(&mut state.buffer);
+            // Taken while it is cold, or not at all: a write since opened it.
+            match digest(piece, &mut buffer) {
+                Some(d) if all_cold(piece) => {
+                    state.digests.insert(piece, d);
+                }
+                _ => {
+                    state.digests.remove(&piece);
+                }
+            }
+            state.buffer = buffer;
+        }
+
+        /// A look: a few cold pieces digested again, and now and then a line.
+        pub(super) fn look(frame: u64) {
+            if !on() {
+                return;
+            }
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(state) = state.as_mut() else {
+                return;
+            };
+            let mut buffer = std::mem::take(&mut state.buffer);
+            let mut next: Vec<(usize, u64)> = state.digests.range(state.cursor + 1..).take(LOOK).map(|(&p, &d)| (p, d)).collect();
+            if next.len() < LOOK {
+                let more = LOOK - next.len();
+                next.extend(state.digests.range(..=state.cursor).take(more).map(|(&p, &d)| (p, d)));
+            }
+            for (piece, was) in next {
+                state.cursor = piece;
+                if !all_cold(piece) {
+                    WARMED.fetch_add(1, Relaxed);
+                    state.digests.remove(&piece);
+                    continue;
+                }
+                let now = digest(piece, &mut buffer);
+                // Cold before and after the read: no write went through a
+                // guard while it was read.
+                if !all_cold(piece) {
+                    WARMED.fetch_add(1, Relaxed);
+                    state.digests.remove(&piece);
+                    continue;
+                }
+                let Some(now) = now else {
+                    UNREADABLE.fetch_add(1, Relaxed);
+                    state.digests.remove(&piece);
+                    continue;
+                };
+                CHECKED.fetch_add(1, Relaxed);
+                if now != was {
+                    let n = CHANGED.fetch_add(1, Relaxed);
+                    if n < NAMED {
+                        tracing::warn!(
+                            "cold check: the piece at {:#x} ({} KiB) changed while cold, written past the guards",
+                            piece * PIECE * BLOCK,
+                            PIECE * BLOCK / 1024
+                        );
+                    }
+                    // Looked at again from this digest on.
+                    state.digests.insert(piece, now);
+                }
+            }
+            state.buffer = buffer;
+            if frame >= state.line + LINE_FRAMES {
+                state.line = frame;
+                tracing::info!(
+                    "cold check (VICTORY_COLD_CHECK): {} pieces of {} MiB digested again, {} changed while cold, {} warmed before a look, {} unreadable; {} pieces held",
+                    CHECKED.load(Relaxed),
+                    (PIECE * BLOCK) >> 20,
+                    CHANGED.load(Relaxed),
+                    WARMED.load(Relaxed),
+                    UNREADABLE.load(Relaxed),
+                    state.digests.len()
+                );
             }
         }
     }
