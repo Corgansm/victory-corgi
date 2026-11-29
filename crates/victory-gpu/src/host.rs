@@ -6245,6 +6245,11 @@ impl Host {
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
+        {
+            let title: Vec<*mut std::ffi::c_void> = runs.iter().filter_map(|r| r.list.cast::<ID3D12CommandList>().ok()).map(|l| l.as_raw()).collect();
+            stamps::split::interleave(self, &mut lists, &mut firsts, &title);
+        }
+        #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
