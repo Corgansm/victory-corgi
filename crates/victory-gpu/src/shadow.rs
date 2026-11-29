@@ -777,8 +777,12 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    // Up to the line of buffers the CPU only writes (`Host::staging_buffer`,
+    // 93 hundredths of the budget; it was four fifths): run
+    // 20261128-215851 kept 251 windows, 1,040 MB, in the PC's memory with
+    // the PC paging and two gigabytes of the card's budget unused.
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && u128::from(used + size) * 100 > u128::from(budget) * u128::from(crate::host::cpu_written_percent())
     {
         window_placed(place::NO_BUDGET, size);
         window_wanted(size);
@@ -2762,6 +2766,8 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // Pages left card newer whose bytes this copy holds go in first.
+        crate::lazy::forget_copy(self as *const Shadow as usize);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -4805,6 +4811,12 @@ impl Shadow {
             put += merged;
         }
         put
+    }
+
+    /// Whether `at` is in the copy's own bytes (for `crate::lazy`, which
+    /// leaves the card's bytes there only while the copy lives).
+    pub(crate) fn holds(&self, at: *const u8) -> bool {
+        (self.data as usize..self.data as usize + self.len as usize).contains(&(at as usize))
     }
 
     /// [`Shadow::relay_merge`] of a piece `[at, at + n)` (within one 64 KiB

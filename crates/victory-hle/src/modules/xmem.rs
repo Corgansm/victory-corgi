@@ -18,7 +18,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESET, MEM_RESET_UNDO,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
@@ -595,6 +595,25 @@ impl Shown {
     }
 }
 
+/// For the GPU side's descriptor heap check (diagnostics): every address
+/// that shows the page the title sees at `at`, from our own record of the
+/// views (`physical.views`, [`SHOWN`]). `None` if `at` is in no view of ours
+/// or the record is being changed right now (not waited for: the caller
+/// holds locks of its own).
+#[cfg(feature = "diagnostics")]
+fn shown_where(at: usize) -> Option<Vec<usize>> {
+    let slice = {
+        let p = PHYSICAL.try_lock().ok()?;
+        let (&base, (len, slice)) = p.views.range(..=at).next_back()?;
+        if at >= base + len {
+            return None;
+        }
+        Slice { section: slice.section.clone(), index: slice.index + (at - base) / PAGE }
+    };
+    let shown = SHOWN.try_read().ok()?;
+    Some(shown.at(&slice).into_iter().map(|(a, _)| a).collect())
+}
+
 /// See [`pages_written`].
 pub(crate) fn stream_notice() -> bool {
     static ON: LazyLock<bool> =
@@ -678,6 +697,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::set_shown_query(shown_where);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -1880,12 +1901,38 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     unsafe { VirtualFree(address, size, kind) }
 }
 
+/// The title's own `VirtualAlloc`. A commit over memory already committed
+/// sets its protection to the one asked for, and a reset may change its
+/// bytes: either way, behind the GPU side's back. Its guards (read-only
+/// blocks, `victory_gpu::watch`) would go read-write with nobody told, the
+/// title's writes there would never fault, and the blocks would stay noted
+/// clean while their bytes change (run 20261129-042825: 2,711 heap blocks
+/// held clean changed with no write noted). So the GPU side hears of it as
+/// of `XMemVirtualAlloc`'s memory: before, so that pages it left are put in
+/// while the address still shows them; after, for blocks a refresh on
+/// another thread guarded again in between.
+extern "system" fn title_virtual_alloc(address: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    let over = !address.is_null() && size != 0 && kind & (MEM_COMMIT | MEM_RESET | MEM_RESET_UNDO) != 0;
+    if over {
+        victory_gpu::title_memory_allocated(address as usize, size);
+    }
+    // SAFETY: the title's own arguments.
+    let at = unsafe { VirtualAlloc(address, size, kind, protect) };
+    if !at.is_null() && kind & (MEM_COMMIT | MEM_RESET | MEM_RESET_UNDO) != 0 {
+        // A commit rounds out to whole pages: from where it was asked.
+        let from = if address.is_null() { at as usize } else { address as usize };
+        victory_gpu::title_memory_allocated(from, size);
+    }
+    at
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),

@@ -76,9 +76,7 @@
 *.swp
 Thumbs.db
 .DS_Store
-/_debugger/
-/1/
-*.png
-*.jpg
-*.jpeg
-*.webp
+
+# Local working folders (backups and tool output), never part of the repo
+/_backup/
+/Claude outputs/

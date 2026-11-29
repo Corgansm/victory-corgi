@@ -1640,6 +1640,13 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // Written through views of ours, which the GPU side's guards do not
+    // cover: what shaders wrote there and is not in yet goes in first, and
+    // none is left there until the bytes are (`victory_gpu::title_memory_putting`).
+    let _putting: Vec<victory_gpu::Putting> = super::xmem::shown_at(pages, offset, len)
+        .into_iter()
+        .map(|(at, n)| victory_gpu::title_memory_putting(at, n))
+        .collect();
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {

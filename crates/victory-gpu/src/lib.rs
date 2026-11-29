@@ -86,6 +86,16 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+// Which side holds each shared page's newest bytes (the plan's Part I; step MM1:
+// the table and its test, told nothing yet).
+mod model;
+mod lazy;
+#[cfg(windows)]
+mod trim;
+mod alive;
+#[cfg(test)]
+mod memprobe;
+pub use lazy::{Putting, putting as title_memory_putting};
 // Settings changed while the title runs, and their menus (VICTORY_LIVE_FILE).
 #[cfg(windows)]
 mod live;
@@ -128,6 +138,8 @@ pub fn frame_phase() -> u32 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use inplace::set_shown_query;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

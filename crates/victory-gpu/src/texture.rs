@@ -792,6 +792,14 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Digest(u128);
 
+#[cfg(feature = "diagnostics")]
+impl Digest {
+    /// Its low 64 bits, for a check that keeps many.
+    pub(crate) fn low(self) -> u64 {
+        self.0 as u64
+    }
+}
+
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
@@ -1905,7 +1913,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = host.staging_buffer(total)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

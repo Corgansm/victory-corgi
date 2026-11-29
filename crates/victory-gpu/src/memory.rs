@@ -1184,6 +1184,7 @@ pub(crate) fn card_copy(list: &HostList, to: u64, from: u64, bytes: u64) -> bool
 
 /// A buffer in the PC's memory the card reads, with the CPU's mapping (the
 /// native builder's plans).
+#[track_caller]
 pub(crate) fn shared_buffer(bytes: u64) -> Option<(ID3D12Resource, usize)> {
     host().and_then(|h| h.shared_buffer(bytes)).map(|(buffer, data)| (buffer, data as usize))
 }

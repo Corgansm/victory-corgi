@@ -307,6 +307,8 @@ pub(crate) fn sync_heaps() {
     let mut kinds = [0u64; 5];
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
+    #[cfg(feature = "diagnostics")]
+    let check = heap_check::due();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
@@ -460,6 +462,10 @@ pub(crate) fn sync_heaps() {
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
         }
+        #[cfg(feature = "diagnostics")]
+        if check {
+            heap_check::heap(start, step, u64::from(mirrored_count), host, written);
+        }
     }
     drop(heaps);
     let micros = started.elapsed().as_micros() as u64;
@@ -472,6 +478,320 @@ pub(crate) fn sync_heaps() {
     }
     for (count, n) in SYNCED_KINDS.iter().zip(kinds) {
         count.fetch_add(n, Relaxed);
+    }
+}
+
+/// The check of [`sync_heaps`]'s narrow scan (the plan's MM4 exit test:
+/// over a session a full scan finds nothing the narrow one missed),
+/// `VICTORY_HEAP_SYNC_CHECK=<n>` (diagnostics builds; 0 or unset: off):
+/// every `n`th sync reads each heap whole and finds the slots whose record
+/// is not the one the narrow scan last saw. A slot found so at two checks
+/// in a row, with the same record, was missed: a whole sync came between,
+/// and the write watch did not say its page was written. One found once is
+/// a write in flight, which the next sync takes.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod heap_check {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Checks, slots differing at the last, missed since the start, bytes
+    /// read at the last, microseconds of the last.
+    static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    /// Of each heap, its bytes at the last check.
+    static PREV: Mutex<Option<HashMap<u64, Vec<u8>>>> = Mutex::new(None);
+    /// Of each heap, its blocks at the last check: clean, noted, digest.
+    static BLOCKS: Mutex<Option<HashMap<u64, Vec<(bool, Option<u64>, Option<u64>)>>>> = Mutex::new(None);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    /// Of each heap (by its start), the slots that differed at the last
+    /// check and their records.
+    /// With each, the number of that heap's check it was first found at
+    /// (consecutively), and the heap's checks so far.
+    /// And the journal's note for the slot's page then.
+    static LAST: Mutex<Option<HashMap<u64, (u64, HashMap<u32, (Vec<u8>, u64, Option<u64>)>)>>> = Mutex::new(None);
+    /// Slots found with the same record at two checks in a row whose page
+    /// was noted written in between: written again since (the title writes
+    /// some slots every frame, over and over with the same few records, so
+    /// two checks can find the same one with newer writes between), not
+    /// missed by the narrow scan.
+    static REWRITTEN: AtomicU64 = AtomicU64::new(0);
+    /// Slots kept per heap past which no more are.
+    const KEPT: usize = 1 << 18;
+
+    fn every() -> u64 {
+        static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *N.get_or_init(|| std::env::var("VICTORY_HEAP_SYNC_CHECK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    }
+
+    /// Whether this sync checks.
+    pub(super) fn due() -> bool {
+        let every = every();
+        every != 0 && CALLS.fetch_add(1, Relaxed) % every == every - 1
+    }
+
+    /// Checks the heap at `start` (`count` slots of `step` bytes).
+    pub(super) fn heap(start: u64, step: u64, count: u64, host: &super::host::HostHeap, written: &crate::watch::Tracked) {
+        crate::watch::protecthook::report();
+        crate::watch::protecthook::watch_range(start as usize, start as usize + (step * count) as usize);
+        const CHUNK: usize = 64 << 10;
+        let began = std::time::Instant::now();
+        let step = step as usize;
+        let (from, end) = (start as usize, start as usize + count as usize * step);
+        let mut now: Vec<(u32, Vec<u8>)> = Vec::new();
+        // The whole heap as read (zeros where it could not be), kept for the
+        // next check.
+        let mut whole = vec![0u8; end - from];
+        // Each 64 KiB block's state before the read, and its digest from it.
+        let states = crate::watch::blocks_state(from, end);
+        let mut digests: Vec<Option<u64>> = vec![None; states.len()];
+        let mut read = 0u64;
+        let mut at = from;
+        while at < end {
+            let to = (at + CHUNK).min(end);
+            // Whole records only: from the first that begins here.
+            let first = (at - from).div_ceil(step);
+            let (a, b) = (from + first * step, to - (to - from) % step);
+            if a < b && crate::host::read_into(a as *const u8, &mut whole[a - from..b - from]) {
+                read += (b - a) as u64;
+                host.copied_differing(first as u32, &whole[a - from..b - from], step, &mut now);
+                // Chunks are 64 KiB from the heap's start, which is 64 KiB aligned.
+                if at % CHUNK == 0 && b - a == CHUNK
+                    && let Some(d) = digests.get_mut((at - (from & !(CHUNK - 1))) / CHUNK)
+                {
+                    *d = Some(crate::texture::digest(&whole[a - from..b - from]).low());
+                }
+            }
+            at = to;
+        }
+        // The blocks' state again now that they are read: a block the title
+        // opened by a write while the read went on was clean before it and
+        // holds the new bytes (run 20261129-055508: every block "changed
+        // while clean" had been opened by a fault in the frame of the check,
+        // and was not noted clean again yet). Clean at a check means clean
+        // both before and after its read, with nothing noted in between.
+        let after = crate::watch::blocks_state(from, end);
+        let states: Vec<(bool, Option<u64>)> = states
+            .iter()
+            .zip(&after)
+            .map(|(b, a)| (b.0 && a.0 && b.1 == a.1, b.1))
+            .collect();
+        let answers = written.answers();
+        // Of the blocks the guards hold read-only and clean: in our working
+        // set, and of those writable there (the page's own protection), by
+        // the view they lie in (the first 10 MiB, the rest).
+        {
+            let base = from & !(CHUNK - 1);
+            let mut counts = [[0u64; 3]; 2];
+            for (k, st) in states.iter().enumerate() {
+                if !st.0 {
+                    continue;
+                }
+                let address = base + k * CHUNK;
+                let ((valid, _, _, prot), _) = crate::watch::share_of(address);
+                let c = &mut counts[usize::from(address - from >= 10 << 20)];
+                c[0] += 1;
+                c[1] += u64::from(valid);
+                c[2] += u64::from(valid && prot & 0x4 != 0);
+            }
+            let n = STATS[0].load(Relaxed);
+            if n % 200 == 0 && states.len() > 100 {
+                tracing::info!(
+                    heap = format_args!("{start:#x}"),
+                    first = ?counts[0],
+                    rest = ?counts[1],
+                    "VICTORY_HEAP_SYNC_CHECK: clean blocks [held, in the working set, writable there], the first 10 MiB and the rest"
+                );
+            }
+        }
+        // A block held read-only and clean at the last check and now, with no
+        // write noted between, whose bytes changed: written past the guards.
+        {
+            let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            let blocks = blocks.get_or_insert_with(HashMap::new);
+            let before = blocks.insert(start, states.iter().zip(&digests).map(|(s, d)| (s.0, s.1, *d)).collect());
+            if let Some(before) = before {
+                for (k, ((was_clean, was_noted, was), (is_clean, is_noted))) in before.iter().zip(states.iter()).enumerate() {
+                    let (Some(was), Some(is)) = (was, digests.get(k).copied().flatten()) else {
+                        continue;
+                    };
+                    if *was_clean && *is_clean && was_noted == is_noted && *was != is {
+                        let n = STATS[6].fetch_add(1, Relaxed) + 1;
+                        if n <= 30 {
+                            let address = (from & !(CHUNK - 1)) + k * CHUNK;
+                            let prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
+                            let old = prev.as_ref().and_then(|p| p.get(&start));
+                            let (lo, hi) = (address - from, (address - from + CHUNK).min(whole.len()));
+                            let mut changed: Vec<usize> = Vec::new();
+                            if let Some(old) = old.filter(|o| o.len() == whole.len()) {
+                                for slot in (lo / step)..(hi / step) {
+                                    if old[slot * step..(slot + 1) * step] != whole[slot * step..(slot + 1) * step] {
+                                        changed.push(slot);
+                                    }
+                                }
+                            }
+                            let hex = |b: &[u8]| b.iter().take(12).map(|x| format!("{x:02x}")).collect::<String>();
+                            // The first few changed: old, new, and another slot of the heap
+                            // that holds the new record now (where it may be copied from).
+                            let shown: Vec<String> = changed
+                                .iter()
+                                .take(4)
+                                .map(|&slot| {
+                                    let new = &whole[slot * step..(slot + 1) * step];
+                                    let was = old.map_or(String::new(), |o| hex(&o[slot * step..(slot + 1) * step]));
+                                    let also = (0..whole.len() / step)
+                                        .find(|&o| o != slot && &whole[o * step..(o + 1) * step] == new && new.iter().any(|&x| x != 0));
+                                    format!("slot {slot}: {was} -> {} also at {:?}", hex(new), also)
+                                })
+                                .collect();
+                            let runtime = crate::inplace::runtime_shown(address);
+                            tracing::warn!(
+                                n,
+                                slots = changed.len(),
+                                ?shown,
+                                ?runtime,
+                                heap = format_args!("{start:#x}"),
+                                block = format_args!("{address:#x}"),
+                                recorded = %crate::inplace::recorded_at(address),
+                                mapped = %crate::watch::protecthook::mappings_of(address),
+                                unseen = ?(0..16)
+                                    .filter_map(|p| crate::watch::unseen::of(address + p * 4096).map(|(f, k)| (p, f, k)))
+                                    .collect::<Vec<_>>(),
+                                frame = crate::frame::current(),
+                                beside = ?crate::watch::besidelog::of(address / CHUNK),
+                                opened = %crate::watch::protecthook::last_opened(address),
+                                share = ?crate::watch::share_of(address),
+                                noted = ?is_noted,
+                                "VICTORY_HEAP_SYNC_CHECK: a heap block held read-only and clean changed with no write noted"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        PREV.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(start, std::mem::take(&mut whole));
+        // The bit's rule, over the heap: none may be published unclean.
+        let unclean = crate::watch::published_unclean(from, end);
+        if !unclean.is_empty() {
+            let n = STATS[5].fetch_add(unclean.len() as u64, Relaxed);
+            if n < 40 {
+                let shown: Vec<String> = unclean.iter().take(6).map(|u| format!("{:#x}:prot={}:absent={}:beside={}:{:#x}", u.0, u.1, u.2, u.3, u.4)).collect();
+                tracing::warn!(
+                    heap = format_args!("{start:#x}"),
+                    blocks = unclean.len(),
+                    ?shown,
+                    "VICTORY_HEAP_SYNC_CHECK: heap blocks known clean by their bit that the guards do not hold clean"
+                );
+            }
+        }
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let (checks, last) = last.get_or_insert_with(HashMap::new).entry(start).or_default();
+        let check = *checks;
+        *checks += 1;
+        let mut firsts: HashMap<u32, u64> = HashMap::new();
+        // The journal's note of each differing slot's page, now.
+        let mut notes: HashMap<usize, Option<u64>> = HashMap::new();
+        let mut noted_of = |slot: u32| *notes.entry((from + slot as usize * step) / crate::watch::PAGE).or_insert_with(|| written.state_of(from + slot as usize * step).1);
+        let mut noted_now: HashMap<u32, Option<u64>> = HashMap::new();
+        for (slot, record) in &now {
+            let before = last.get(slot);
+            firsts.insert(*slot, before.map_or(check, |b| b.1));
+            let noted = noted_of(*slot);
+            noted_now.insert(*slot, noted);
+            if before.map(|b| &b.0) == Some(record) && before.is_some_and(|b| b.2 != noted) {
+                REWRITTEN.fetch_add(1, Relaxed);
+            } else if before.map(|b| &b.0) == Some(record) {
+                let n = STATS[2].fetch_add(1, Relaxed) + 1;
+                if n <= 60 {
+                    let address = from + *slot as usize * step;
+                    let (taken, noted, clean) = written.state_of(address);
+                    let takes = written.takes_of(address);
+                    let held: String = host.copied_at(*slot, step).iter().take(16).map(|b| format!("{b:02x}")).collect();
+                    let (protected, guards_clean, absent, protection) = crate::watch::block_state(address);
+                    let landed = [2, 30, 300].map(|f| crate::watch::landed_within(address, f));
+                    let unseen = crate::watch::unseen::of(address);
+                    let bit = crate::watch::watch_bit(address);
+                    let share = crate::watch::share_of(address);
+                    let recorded = crate::inplace::recorded_at(address);
+                    let word = |n: usize| record.get(4 * n..4 * n + 4).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
+                    let made = (word(0) == super::VIEW_TAG)
+                        .then(|| {
+                            let r = super::RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+                            r.as_ref().and_then(|r| r.get(&(word(1), word(2))).copied())
+                        })
+                        .flatten()
+                        .map(|(at, frame)| format!("written by record() at {at:#x}, {} frames ago", crate::frame::current().saturating_sub(frame)));
+                    let aliases: Vec<String> =
+                        crate::watch::aliases_of(address).iter().map(|(a, p, x)| format!("{a:#x}:{p}:{x:#x}")).collect();
+                    // Last: it may note the block written.
+                    let alone = if n <= 3 { Some(crate::watch::ask_block(address)) } else { None };
+                    let (ahead, published) = crate::watch::answered_without_asking(from, end);
+                    let first_check = before.map_or(check, |b| b.1);
+                    let bytes: String = record.iter().take(16).map(|b| format!("{b:02x}")).collect();
+                    tracing::warn!(
+                        ?made,
+                        %recorded,
+                        ?share,
+                        ?aliases,
+                        ?alone,
+                        ?answers,
+                        ?bit,
+                        ahead,
+                        published,
+                        ?unseen,
+                        first_check,
+                        check,
+                        record = %bytes,
+                        ?landed,
+                        protected,
+                        guards_clean,
+                        absent,
+                        protection = format_args!("{protection:#x}"),
+                        n,
+                        heap = format_args!("{start:#x}"),
+                        slot,
+                        address = format_args!("{address:#x}"),
+                        guarded = crate::watch::guarded(address, address + step),
+                        ?taken,
+                        ?noted,
+                        clean,
+                        %takes,
+                        %held,
+                        "VICTORY_HEAP_SYNC_CHECK: a slot the title wrote that the narrow scan did not see (differing at two checks in a row)"
+                    );
+                }
+            }
+        }
+        let differing = now.len() as u64;
+        last.clear();
+        last.extend(now.into_iter().take(KEPT).map(|(slot, record)| {
+            let first = firsts.get(&slot).copied().unwrap_or(check);
+            (slot, (record, first, noted_now.get(&slot).copied().flatten()))
+        }));
+        STATS[0].fetch_add(1, Relaxed);
+        STATS[1].store(differing, Relaxed);
+        STATS[3].store(read, Relaxed);
+        STATS[4].store(began.elapsed().as_micros() as u64, Relaxed);
+    }
+
+    /// With the frame line.
+    pub(super) fn line() {
+        if every() == 0 {
+            return;
+        }
+        let s = STATS.each_ref().map(|a| a.load(Relaxed));
+        tracing::info!(
+            "descriptor heap check (VICTORY_HEAP_SYNC_CHECK): {} heaps checked so far, {} slots differing at the last (writes in flight), {} missed since the start ({} more written again between two checks), {} heap blocks found published unclean, {} changed while clean; the last read {:.1} MB in {:.1} ms; the title's commits over guarded blocks so far {} ({} blocks)",
+            s[0],
+            s[1],
+            s[2],
+            REWRITTEN.load(Relaxed),
+            s[5],
+            s[6],
+            s[3] as f64 / (1 << 20) as f64,
+            s[4] as f64 / 1000.0,
+            crate::watch::COMMITTED_OVER[0].load(Relaxed),
+            crate::watch::COMMITTED_OVER[1].load(Relaxed)
+        );
     }
 }
 
@@ -534,6 +854,8 @@ pub(crate) fn sync_line(frames: f64) {
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    #[cfg(feature = "diagnostics")]
+    heap_check::line();
     if pages == 0 {
         return;
     }
@@ -1321,11 +1643,26 @@ pub(crate) fn make_waiting() {
     }
 }
 
+/// With diagnostics, for the descriptor heap check: the address each view
+/// record was last written at by [`record`], by (index, generation), with the
+/// frame.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static RECORDED: std::sync::Mutex<Option<std::collections::HashMap<(u32, u32), (u64, u64)>>> = std::sync::Mutex::new(None);
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
     let [i, generation] = words_for(view);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        let mut r = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+        let r = r.get_or_insert_with(std::collections::HashMap::new);
+        if r.len() >= 1 << 21 {
+            r.clear();
+        }
+        r.insert((i, generation), (handle, crate::frame::current()));
+    }
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]

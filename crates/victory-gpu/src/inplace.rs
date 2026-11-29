@@ -338,6 +338,12 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.pages_twice += usize::from(twice);
         }
     }
+    // What shaders wrote there and is not in yet goes in: the new view
+    // shows the pages as they are (`crate::lazy`).
+    let ours = views().whole.iter().find(|w| w.0 == section).map(|w| w.1).filter(|&b| b != 0);
+    if let Some(base) = ours {
+        crate::lazy::serve_ours(base + offset as usize, len);
+    }
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
@@ -401,6 +407,52 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
 
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
+/// With diagnostics: the runtime's own answer to where the page at a title
+/// address is shown (every address, its own too), set by the runtime
+/// ([`set_shown_query`]); `None` if it is not set or could not answer now.
+#[cfg(feature = "diagnostics")]
+static SHOWN_QUERY: std::sync::OnceLock<fn(usize) -> Option<Vec<usize>>> = std::sync::OnceLock::new();
+
+/// The runtime tells how to ask it where a page is shown (diagnostics).
+#[cfg(feature = "diagnostics")]
+pub fn set_shown_query(query: fn(usize) -> Option<Vec<usize>>) {
+    let _ = SHOWN_QUERY.set(query);
+}
+
+/// See [`SHOWN_QUERY`].
+#[cfg(feature = "diagnostics")]
+pub(crate) fn runtime_shown(at: usize) -> Option<Vec<usize>> {
+    SHOWN_QUERY.get()?(at)
+}
+
+/// For the descriptor heap check: the section and the offset of the 64 KiB
+/// page at `at` in it, by the views recorded.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn section_at(at: usize) -> Option<(usize, u64)> {
+    let v = views();
+    let (&base, &(bytes, section, offset)) = v.views.range(..=at).next_back()?;
+    let within = at.wrapping_sub(base);
+    (within < bytes).then(|| (section, offset + (within as u64 & !(K64 as u64 - 1))))
+}
+
+/// For the descriptor heap check: what is recorded of the view that holds
+/// `at`: its base, bytes, section and offset, and the addresses recorded for
+/// the 64 KiB page at `at` (all of them, with this one).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn recorded_at(at: usize) -> String {
+    let v = views();
+    let Some((&base, &(bytes, section, offset))) = v.views.range(..=at).next_back() else {
+        return "no view recorded at or before it".to_owned();
+    };
+    let within = at.wrapping_sub(base);
+    if within >= bytes {
+        return format!("the view before it ends first: {base:#x}+{bytes:#x}");
+    }
+    let key = (section, offset + (within as u64 & !(K64 as u64 - 1)));
+    let shown = v.pages.get(&key).map_or(0, Vec::len);
+    format!("view {base:#x}+{bytes:#x} of section {section:#x} at {offset:#x}; the page shown at {shown} addresses recorded")
+}
+
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     let v = views();
     let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {

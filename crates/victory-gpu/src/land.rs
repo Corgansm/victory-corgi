@@ -594,8 +594,7 @@ unsafe fn piece_at(
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
     let base = title / PAGE;
-    if beside.is_none() {
-        drop(reading);
+    let differ = |differing: &mut [bool; BLOCK / PAGE + 1]| {
         differing.fill(false);
         for_pages(title, parts, |from, n| {
             // SAFETY: the caller's.
@@ -603,6 +602,26 @@ unsafe fn piece_at(
                 differing[(title + from) / PAGE - base] = true;
             }
         });
+    };
+    // Pages left card newer, not merged now (`crate::lazy`, the plan's MM2).
+    // Only where `held` is the copy's own bytes, which live as long as it.
+    // SAFETY: the job holds its copies until the landing is done.
+    let lazy = crate::lazy::on() && !copy.is_null() && unsafe { &*copy }.holds(held);
+    if lazy {
+        differ(&mut differing);
+        // SAFETY: the caller's.
+        unsafe { crate::lazy::land(title, now, held, parts, &mut differing, base, copy as usize) };
+    } else if crate::lazy::on() {
+        // Another copy of the same title memory may have left pages here
+        // (windows overlap): they go in before these bytes do, as they
+        // would have at their own landing.
+        crate::lazy::serve_range(title, end, crate::lazy::Why::Unheld);
+    }
+    if beside.is_none() {
+        drop(reading);
+        if !lazy {
+            differ(&mut differing);
+        }
         let Some(first) = differing.iter().position(|&d| d) else {
             for_pages(title, parts, |_, _| count(stat::PAGES, 1));
             return 0;
@@ -616,6 +635,9 @@ unsafe fn piece_at(
     let into = beside.unwrap_or(title);
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
+    // Pages with new bytes, for the read share (`crate::watch::probe`).
+    #[cfg(feature = "diagnostics")]
+    let mut probed: Vec<usize> = Vec::new();
     let mut span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
         pages += 1;
@@ -649,6 +671,8 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
+            #[cfg(feature = "diagnostics")]
+            probed.push((title + from) & !(PAGE - 1));
             if beside.is_some() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)
@@ -660,6 +684,10 @@ unsafe fn piece_at(
             }
         }
     });
+    #[cfg(feature = "diagnostics")]
+    if beside.is_some() && (dwords > 0 || new_pages > 0) {
+        crate::watch::besidelog::note(title / BLOCK, if span.is_some() { 0 } else { 1 });
+    }
     if let Some((from, to)) = span {
         notes.spans.push((from, to - from));
         // Not through a copy that is not to be noted, if that is asked: the
@@ -667,6 +695,12 @@ unsafe fn piece_at(
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
     }
+    #[cfg(feature = "diagnostics")]
+    if new_pages > 0 && crate::model::check::on() {
+        crate::model::check::merged(title);
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::watch::probe::landed(&probed);
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);
     count(stat::NEW_PAGES, new_pages);

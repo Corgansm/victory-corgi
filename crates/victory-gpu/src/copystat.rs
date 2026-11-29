@@ -914,12 +914,34 @@ fn log_memory() {
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
     let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();
+    let preludes = crate::host::preludes_pooled();
+    {
+        let alive = crate::alive::alive();
+        let mb = |b: u64| b >> 20;
+        tracing::info!(
+            "buffers of ours alive by where they lie: upload memory (the PC's) {} {} MB; the PC's memory shaders write {} {} MB; \
+             the card's memory the CPU maps {} {} MB; read-back memory (the PC's) {} {} MB",
+            alive[0][0],
+            mb(alive[0][1]),
+            alive[1][0],
+            mb(alive[1][1]),
+            alive[2][0],
+            mb(alive[2][1]),
+            alive[3][0],
+            mb(alive[3][1]),
+        );
+        let places: Vec<String> = crate::alive::biggest(12)
+            .into_iter()
+            .map(|(file, line, kind, n, bytes)| format!("{file}:{line} {kind:?} {n} {} MB", bytes >> 20))
+            .collect();
+        tracing::info!("buffers of ours alive, by the place that made them: {}", places.join("; "));
+    }
     tracing::info!(
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
          views and {} views of placed memory; shapes of placed views kept: {}; host lists: {} \
-         made by the host, {} preludes made for them, private bytes grew {:.0} MB while \
-         lists were made; twins of depth textures: {:.0} MB; host copies of \
+         made by the host, {} preludes made for them ({} taken now, {} free in the pool, at most \
+         {} taken at once), private bytes grew {:.0} MB while lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB, let go for that since the start {} \
          ({:.0} MB); the pipeline library's mapped file \
@@ -931,6 +953,9 @@ fn log_memory() {
         views[5],
         lists[0],
         lists[1],
+        preludes[0],
+        preludes[1],
+        preludes[2],
         lists[2] as i64 as f64 / (1 << 20) as f64,
         mb(census[7]),
         mb(census[8]),

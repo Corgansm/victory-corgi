@@ -3067,6 +3067,33 @@ impl HostHeap {
         }
     }
 
+    /// With the check (`super::heap_check`): the slots of `records` (as
+    /// the title has them now, from slot `first` on, `step` bytes each)
+    /// that are not the ones last seen, as (slot, record). Nothing changes.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn copied_differing(&self, first: u32, records: &[u8], step: usize, out: &mut Vec<(u32, Vec<u8>)>) {
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        for (n, record) in records.chunks_exact(step).enumerate() {
+            let at = (first as usize + n) * step;
+            // Never looked at: last seen as nothing.
+            let same = match copied.get(at..at + step) {
+                Some(last) => last == record,
+                None => record.iter().all(|&b| b == 0),
+            };
+            if !same {
+                out.push((first + n as u32, record.to_vec()));
+            }
+        }
+    }
+
+    /// For the descriptor heap check: the record last seen at `slot`.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn copied_at(&self, slot: u32, step: usize) -> Vec<u8> {
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let at = slot as usize * step;
+        copied.get(at..at + step).map_or_else(Vec::new, <[u8]>::to_vec)
+    }
+
     /// The records last seen of the title's heap, `step` bytes each, held for
     /// threads that compare what they read of its changed pages beside one
     /// another ([`Copied::changes`]; `super::sync_heaps`: the title copies

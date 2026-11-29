@@ -181,7 +181,7 @@ impl Names {
 
     /// A name for `address`: our own functions by their names, others by
     /// their module and place in it.
-    fn of(&mut self, address: usize) -> String {
+    pub(super) fn of(&mut self, address: usize) -> String {
         if let Some(name) = self.known.get(&address) {
             return name.clone();
         }

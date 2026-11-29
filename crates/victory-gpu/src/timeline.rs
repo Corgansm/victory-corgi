@@ -29,6 +29,14 @@ mod report;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use hooks::import;
+
+/// Names of code addresses (our own functions by their names, from the
+/// `.pdb` beside the program), for reports other than the timeline's.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn names(addresses: &[usize]) -> Vec<String> {
+    let mut names = report::Names::new();
+    addresses.iter().map(|&a| names.of(a)).collect()
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]

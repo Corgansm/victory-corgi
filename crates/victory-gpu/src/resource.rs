@@ -1806,12 +1806,15 @@ pub(crate) fn room_lately() -> bool {
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
-/// textures picked by index are made ([`room`]): 90 unless
+/// textures picked by index are made ([`room`]): 95 unless
 /// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). At 90 about a
 /// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
 /// textures wait (runs 170-174); the card copies of title buffers from
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
-/// and 94 gives the textures about that much back.
+/// and 94 gives the textures about that much back. Run 20261128-212749 sat
+/// at 9.4 GB of a 10.9 GB budget with the PC's memory full: 95 uses the
+/// card's memory up to some 500 MB under the budget (above it the system
+/// moves the card's memory into the PC's, which ended runs 20 and 24).
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1819,7 +1822,7 @@ fn room_percent() -> u64 {
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+            .map_or(95, |percent| percent.clamp(50, 97))
     })
 }
 
@@ -1857,6 +1860,25 @@ pub(crate) fn copy_state(this: This) -> Option<(u8, u64, u64)> {
         Some((host, _)) => (2, host.bytes, memory),
         None => (u8::from(r.host.gone.load(Relaxed)), footprint(&r.desc).map_or(0, |f| f.size), memory),
     })
+}
+
+/// For the plan's MM3: every texture the title placed in its own memory,
+/// as (address, bytes of its console layout, whether it has a host copy
+/// now). Not a use of the textures.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn placed_spans() -> Vec<(u64, u64, bool)> {
+    let all: Vec<usize> = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).values().copied().collect();
+    all.into_iter()
+        .filter_map(|r| {
+            let r = resource(r as This);
+            if r.desc.dimension == BUFFER {
+                return None;
+            }
+            let bytes = footprint(&r.desc).map_or(0, |f| f.size);
+            let copied = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            Some((r.data() as u64, bytes, copied))
+        })
+        .collect()
 }
 
 /// One line of where the card's memory is and what the queue of textures
