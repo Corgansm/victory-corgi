@@ -350,9 +350,67 @@ pub(crate) fn title_thread() {
     }
 }
 
+/// With `VICTORY_TIMELINE_SAMPLE_ALL=1`: every thread of the title, not
+/// only those that submit, is sampled (a round each millisecond then). The
+/// chain to a present runs mostly through title threads that do not submit,
+/// "outside our spans", where the title's own code and our calls without
+/// spans of their own (the system's functions we stand in for) both are.
+fn sample_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TIMELINE_SAMPLE_ALL").is_some_and(|v| v == "1"))
+}
+
+/// The process's threads that are the title's: all but ours (named
+/// `victory-...`, `dstorage ...`) and the asking one.
+fn title_threads() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    let mut ids = Vec::new();
+    // SAFETY: plain calls; the entry is plain data with its size set.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return ids;
+        }
+        let (process, me) = (GetCurrentProcessId(), GetCurrentThreadId());
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut more = Thread32First(snap, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+                let id = entry.th32ThreadID;
+                let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+                let mut ours = false;
+                if !handle.is_null() {
+                    let mut name: *mut u16 = std::ptr::null_mut();
+                    if GetThreadDescription(handle, &mut name) >= 0 && !name.is_null() {
+                        let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                        let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+                        ours = text.starts_with("victory") || text.starts_with("dstorage");
+                        windows_sys::Win32::Foundation::LocalFree(name.cast());
+                    }
+                    CloseHandle(handle);
+                }
+                if !ours {
+                    ids.push(id);
+                }
+            }
+            more = Thread32Next(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+    }
+    ids
+}
+
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
-/// on a value in memory has no event of its own).
+/// on a value in memory has no event of its own). With [`sample_all`], every
+/// title thread, each millisecond.
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
@@ -363,9 +421,15 @@ fn sample() {
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
+    let all = sample_all();
+    let (mut threads, mut listed) = (Vec::new(), 0u64);
     while on() {
-        for place in &TITLES {
-            let id = place.load(Ordering::Relaxed);
+        if all && ticks().saturating_sub(listed) > frequency() / 4 {
+            threads = title_threads();
+            listed = ticks();
+        }
+        let titles: Vec<u32> = if all { threads.clone() } else { TITLES.iter().map(|p| p.load(Ordering::Relaxed)).collect() };
+        for id in titles {
             if id == 0 {
                 continue;
             }
@@ -413,7 +477,7 @@ fn sample() {
             }
             put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
         }
-        let until = ticks() + frequency() / 4000;
+        let until = ticks() + frequency() / if all { 1000 } else { 4000 };
         while ticks() < until {
             std::hint::spin_loop();
         }
