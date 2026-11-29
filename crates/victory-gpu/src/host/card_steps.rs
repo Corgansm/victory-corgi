@@ -7,6 +7,35 @@ use std::sync::Arc;
 use super::*;
 use crate::shadow::Shadow;
 
+/// Diagnostics: nanoseconds of [`Host::card_steps`]' parts: the line's
+/// ranges taken and what blocks them, the copies read elsewhere, what each
+/// step does, the plan, the places read, the list, the slots.
+#[cfg(feature = "diagnostics")]
+static TIMES: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Laps into [`TIMES`] (nothing without diagnostics).
+struct Laps(#[cfg(feature = "diagnostics")] std::time::Instant);
+
+impl Laps {
+    fn begin() -> Laps {
+        Laps(
+            #[cfg(feature = "diagnostics")]
+            std::time::Instant::now(),
+        )
+    }
+
+    /// What came since the last lap was part `i`.
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    fn lap(&mut self, i: usize) {
+        #[cfg(feature = "diagnostics")]
+        {
+            let now = std::time::Instant::now();
+            TIMES[i].fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed);
+            self.0 = now;
+        }
+    }
+}
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
@@ -609,6 +638,11 @@ unsafe impl Send for Own {}
 /// Those that have landed: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
+/// Every `between` buffer made, never let go: the descriptor slots that
+/// fills point at them need not hold them (`constant_slot`'s `kept`). The
+/// lists come back to [`POOL`] and are reused, so these are a few.
+static LIVING: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -659,6 +693,7 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        let mut laps = Laps::begin();
         let (written, read, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -667,10 +702,13 @@ impl Host {
             (line.written.clone(), line.read.clone(), copies(&line))
         };
         blocked_by(&written, &read, runs, false)?;
-        let taken = if copied_read(&copies, runs) {
+        laps.lap(0);
+        let read_elsewhere = copied_read(&copies, runs);
+        laps.lap(1);
+        let taken = if read_elsewhere {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, &read, runs)
+            self.take_steps(&written, &read, runs, &mut laps)
         };
         match taken {
             Ok(taken) => taken,
@@ -684,10 +722,18 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], reads: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(
+        &self,
+        written: &[(usize, usize)],
+        reads: &[(usize, usize)],
+        runs: &[&HostList],
+        laps: &mut Laps,
+    ) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, reads, runs);
+        laps.lap(2);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        laps.lap(3);
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -778,6 +824,7 @@ impl Host {
                 to,
             });
         }
+        laps.lap(4);
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -833,6 +880,7 @@ impl Host {
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
+        laps.lap(5);
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
@@ -844,7 +892,8 @@ impl Host {
                     && *index as usize / 4 % parts == part
                 {
                     // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    // (`own.between` is among [`LIVING`].)
+                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32, false);
                 }
             }
         });
@@ -854,6 +903,7 @@ impl Host {
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
+        laps.lap(6);
         spent.end();
         Ok(Some(Taken {
             own,
@@ -871,6 +921,7 @@ impl Host {
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
+        LIVING.lock().unwrap_or_else(|e| e.into_inner()).push(between.clone());
         let list = self.new_list().ok()?;
         Some(Own { list, between })
     }
@@ -913,6 +964,15 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    #[cfg(feature = "diagnostics")]
+    {
+        let t: Vec<f64> = TIMES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
+        tracing::info!(
+            "steps done on the card, planning per frame, ms: {:.2} the line's ranges and what blocks them, {:.2} copies read \
+             elsewhere, {:.2} what each step does, {:.2} the plan, {:.2} the places read, {:.2} the list, {:.2} the slots",
+            t[0], t[1], t[2], t[3], t[4], t[5], t[6]
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
