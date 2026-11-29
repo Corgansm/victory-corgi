@@ -6233,6 +6233,20 @@ impl Host {
         crate::descriptor::make_waiting();
         #[cfg(feature = "diagnostics")]
         split.part(15);
+        // Diagnostics: `VICTORY_SUBMIT_SPIN_US=<n>` spins n microseconds in
+        // each submission's preparing, to see whether the frame follows this
+        // thread (an experiment: it only costs).
+        #[cfg(feature = "diagnostics")]
+        {
+            static SPIN: OnceLock<u64> = OnceLock::new();
+            let spin = *SPIN.get_or_init(|| std::env::var("VICTORY_SUBMIT_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+            if spin > 0 {
+                let until = std::time::Instant::now() + std::time::Duration::from_micros(spin);
+                while std::time::Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+            }
+        }
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
@@ -10113,6 +10127,12 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     #[track_caller]
+    /// The ticks a second of the queue's timestamps; 0 if it cannot say.
+    pub(crate) fn timestamp_frequency(&self) -> u64 {
+        // SAFETY: a plain query of the host's queue.
+        unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
+    }
+
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);

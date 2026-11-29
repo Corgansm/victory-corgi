@@ -801,6 +801,8 @@ extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
+        #[cfg(feature = "diagnostics")]
+        crate::passtime::stamp(&host.list, std::ptr::from_ref(host) as usize);
         host.close();
     }
     S_OK
@@ -833,6 +835,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     with_state(this, |host, state| {
         host.reset();
         state.reset(pipeline);
+        #[cfg(feature = "diagnostics")]
+        {
+            let key = std::ptr::from_ref(host) as usize;
+            crate::passtime::restarted(key);
+            crate::passtime::start(&host.list, key);
+            crate::passtime::bound(key, pipeline);
+        }
     });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
@@ -1687,6 +1696,10 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(host) = host_list(this) {
+        crate::passtime::bound(std::ptr::from_ref(host) as usize, pipeline);
+    }
     #[cfg(windows)]
     with_state(this, |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
@@ -1724,10 +1737,19 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 }
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            // Diagnostics: left out under `VICTORY_BARRIER_TEST=syncs` (or `all`).
+            #[cfg(feature = "diagnostics")]
+            let skip = crate::copystat::barrier_test() & 4 != 0;
+            #[cfg(not(feature = "diagnostics"))]
+            let skip = false;
+            if !skip {
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::passtime::stamp(&list.list, std::ptr::from_ref(list) as usize);
         }
     }
     let _ = (this, flags, control, address, size);
@@ -2301,6 +2323,8 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
+        #[cfg(feature = "diagnostics")]
+        crate::passtime::stamp(&list.list, std::ptr::from_ref(list) as usize);
     }
     #[cfg(not(windows))]
     let _ = (this, count);

@@ -40,6 +40,8 @@ mod copystat;
 mod heaps;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod passtime;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;

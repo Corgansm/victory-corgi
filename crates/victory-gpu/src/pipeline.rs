@@ -507,6 +507,17 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Diagnostics: a pipeline by its shaders, `stage hash` each.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn describe(this: This) -> String {
+    if this.is_null() {
+        return String::new();
+    }
+    let p = pipeline(this);
+    let names: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+    names.join(", ")
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
