@@ -2826,8 +2826,12 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::passtime::before_dispatch(&list.list, std::ptr::from_ref(list) as usize);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        crate::passtime::after_dispatch(&list.list, std::ptr::from_ref(list) as usize, "dispatch", self.pipeline as This);
         #[cfg(feature = "diagnostics")]
         crate::debugger::pixel::after(list, probe);
         self.buffers_written();
@@ -3192,8 +3196,12 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::passtime::before_dispatch(&list.list, std::ptr::from_ref(list) as usize);
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature = "diagnostics")]
+                    crate::passtime::after_dispatch(&list.list, std::ptr::from_ref(list) as usize, "mesh", self.pipeline as This);
                     #[cfg(feature = "diagnostics")]
                     crate::debugger::pixel::after(list, probe);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -3738,11 +3746,15 @@ impl State {
             let probe = crate::debugger::pixel::before(list, &self.probe_targets(), || self.short("draw", count));
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            crate::passtime::before_dispatch(&list.list, std::ptr::from_ref(list) as usize);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            crate::passtime::after_dispatch(&list.list, std::ptr::from_ref(list) as usize, "draw", self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             crate::debugger::pixel::after(list, probe);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -3847,11 +3859,15 @@ impl State {
             let probe = crate::debugger::pixel::before(list, &self.probe_targets(), || self.short("indexed", indices));
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            crate::passtime::before_dispatch(&list.list, std::ptr::from_ref(list) as usize);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            crate::passtime::after_dispatch(&list.list, std::ptr::from_ref(list) as usize, "indexed draw", self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             crate::debugger::pixel::after(list, probe);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -4140,6 +4156,8 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::passtime::before_dispatch(&list.list, std::ptr::from_ref(list) as usize);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -4152,6 +4170,13 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        crate::passtime::after_dispatch(
+            &list.list,
+            std::ptr::from_ref(list) as usize,
+            if kind == DISPATCH { "indirect dispatch" } else if kind == MESH { "indirect mesh" } else { "indirect draw" },
+            self.pipeline as This,
+        );
         #[cfg(feature = "diagnostics")]
         crate::debugger::pixel::after(list, probe);
         if kind == MESH {

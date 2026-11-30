@@ -85,6 +85,7 @@ fn build() -> [u8; 32] {
             "VICTORY_PAIRS_FIRST",
             "VICTORY_PAIRED_ONLY",
             "VICTORY_LEGACY_SHORT",
+            "VICTORY_LEGACY_PLAIN",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

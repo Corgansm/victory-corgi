@@ -1079,6 +1079,16 @@ pub fn legacy_short() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_SHORT").is_none_or(|v| v != "0"))
 }
 
+/// A measurement, off unless asked: `VICTORY_LEGACY_PLAIN=1` makes the console's legacy products
+/// plain host products ([`Lower::legacy_mul`]): wrong where a factor is 0 and
+/// the other an infinity or no number, and a zero product may be -0. It
+/// measures what the exact forms cost the card, nothing more. A switch the
+/// shader cache keys on (`victory-gpu` `shader_cache`).
+pub fn legacy_plain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_PLAIN").is_some_and(|v| v == "1"))
+}
+
 /// The refusal of a first half of an interpolation whose result is read
 /// as data ([`Lower::interp`]).
 pub(super) const FIRST_HALF: &str = "the first half of an interpolation";
@@ -4277,6 +4287,9 @@ impl<'a> Lower<'a> {
         // comparisons with zero, most of them for this). `VICTORY_LEGACY_SHORT=0`:
         // two comparisons everywhere, as before.
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if legacy_plain() {
+            return m;
+        }
         let zero = self.s.m.f32(0);
         if legacy_short() {
             if a == b {
