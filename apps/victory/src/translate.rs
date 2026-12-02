@@ -433,43 +433,59 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                    }
-                                }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
+    // The shaders are shared out across files, not only inside each: the dump
+    // is a file a shader (8,424 in shaders-highram), and with the threads
+    // taken per file one shader was translated at a time (2026-12-02: 4,209
+    // shaders in 305 s, five of the 14900K's 32 threads busy). This thread
+    // reads the files and hands their shaders on; the others translate.
+    let (send, receive) = std::sync::mpsc::sync_channel::<Vec<u8>>(threads * 4);
+    let receive = Mutex::new(receive);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    // (The lock is let go before the translation.)
+                    let next = lock(&receive).recv();
+                    let Ok(bytes) = next else { break };
+                    let hash = blake3::hash(&bytes);
+                    if !lock(&seen).insert(hash) {
+                        continue;
+                    }
+                    match victory_hle::modules::d3d12x::precompile(&bytes) {
+                        Ok(_) => {
+                            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n.is_multiple_of(1000) {
+                                println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                             }
                         }
-                    });
+                        Err(why) => {
+                            let mut failed = lock(&failed);
+                            failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                        }
+                    }
                 }
             });
         }
-    }
+        let send = send;
+        'files: for root in &paths {
+            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+                if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+                    continue;
+                }
+                let Ok(data) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                for job in sources(&data) {
+                    let Some(bytes) = job.bytes() else { continue };
+                    if send.send(bytes.into_owned()).is_err() {
+                        break 'files;
+                    }
+                }
+            }
+        }
+        // (Dropped here: the threads end once the line is empty.)
+        drop(send);
+    });
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
