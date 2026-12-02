@@ -164,8 +164,11 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 /// ([`work_here`]): by id, with the frame it was asked in.
 #[cfg(windows)]
 type HostWork = Box<dyn FnOnce(&crate::host::HostList) + Send>;
+/// [`HostWork`] with the frame it was asked in, and whether it changes the
+/// host list's descriptor heaps and graphics state as well ([`work_here_all`]).
 #[cfg(windows)]
-static WORK: std::sync::Mutex<Option<std::collections::HashMap<u64, (u64, HostWork)>>> = std::sync::Mutex::new(None);
+static WORK: std::sync::Mutex<Option<std::collections::HashMap<u64, (u64, HostWork, bool)>>> =
+    std::sync::Mutex::new(None);
 
 /// Records host commands of the layer's own at this place of the title's
 /// list `this` (the native structure builder's passes, `crate::rtas`): at
@@ -176,6 +179,20 @@ static WORK: std::sync::Mutex<Option<std::collections::HashMap<u64, (u64, HostWo
 /// is never run is dropped.
 #[cfg(windows)]
 pub(crate) fn work_here(this: This, work: impl FnOnce(&crate::host::HostList) + Send + 'static) {
+    work_at(this, Box::new(work), false);
+}
+
+/// [`work_here`] for work that may set anything on the host list: its
+/// descriptor heaps, both root signatures, targets (an SDK's pass, such as
+/// DLSS, `crate::dlss`). Everything the title set is set again after it
+/// (`crate::draw::State::replay`).
+#[cfg(windows)]
+pub(crate) fn work_here_all(this: This, work: impl FnOnce(&crate::host::HostList) + Send + 'static) {
+    work_at(this, Box::new(work), true);
+}
+
+#[cfg(windows)]
+fn work_at(this: This, work: HostWork, all: bool) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let frame = crate::frame::current();
@@ -185,7 +202,7 @@ pub(crate) fn work_here(this: This, work: impl FnOnce(&crate::host::HostList) + 
         if waiting.len() > 4096 {
             waiting.retain(|_, w| w.0 + 600 > frame);
         }
-        waiting.insert(id, (frame, Box::new(work)));
+        waiting.insert(id, (frame, work, all));
     }
     if !(thin::on() && thin::work(this, id)) {
         host_work(this, id);
@@ -196,10 +213,14 @@ pub(crate) fn work_here(this: This, work: impl FnOnce(&crate::host::HostList) + 
 #[cfg(windows)]
 extern "system" fn host_work(this: This, id: u64) {
     let work = WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|w| w.remove(&id));
-    let Some((_, work)) = work else { return };
+    let Some((_, work, all)) = work else { return };
     with_state(this, |list, state| {
         work(list);
-        state.host_state_replaced();
+        if all {
+            state.replay(list);
+        } else {
+            state.host_state_replaced();
+        }
     });
 }
 
@@ -1056,6 +1077,112 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
     }
     0
+}
+
+/// What the title gives its upscale (`ffxDispatch`, `victory_hle::modules::ffx`):
+/// its textures (title objects), the rendered size in them and the camera's
+/// numbers. From ProjectLeonida/mandy's `list.rs` (GPL-3.0).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Upscale {
+    pub colour: u64,
+    pub depth: u64,
+    pub motion: u64,
+    pub exposure: u64,
+    pub output: u64,
+    pub render: [u32; 2],
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub reset: bool,
+    pub pre_exposure: f32,
+    pub near: f32,
+    pub far: f32,
+    pub frame_ms: f32,
+}
+
+/// Whether the title's upscales can be DLSS (`VICTORY_UPSCALE=dlss`, a build
+/// with the `dlss` feature, a card and driver that run it): started now if
+/// not tried yet. False otherwise: the title's own upscaler stays.
+#[cfg(windows)]
+pub fn dlss_ready() -> bool {
+    #[cfg(feature = "dlss")]
+    {
+        crate::host::host().is_some_and(|host| crate::dlss::ready(&host.device))
+    }
+    #[cfg(not(feature = "dlss"))]
+    {
+        false
+    }
+}
+
+/// The title's upscale as DLSS on the host list behind `this`, at its place
+/// in the list ([`work_here_all`]: at once, or by the thread that translates
+/// the list's calls with `VICTORY_THIN=1`). False if it was not taken: no
+/// DLSS here ([`dlss_ready`]), or no list or textures.
+#[cfg(windows)]
+pub fn upscale(this: *const std::ffi::c_void, up: &Upscale) -> bool {
+    let this: This = this.cast();
+    // A list that only writes its calls down (`VICTORY_THIN=1`) has no host
+    // list yet: `work_here_all` carries the work to the thread that records it.
+    if this.is_null() || up.colour == 0 || up.output == 0 || !dlss_ready() {
+        return false;
+    }
+    #[cfg(feature = "dlss")]
+    {
+        let up = *up;
+        work_here_all(this, move |list| upscale_now(list, &up));
+        true
+    }
+    #[cfg(not(feature = "dlss"))]
+    {
+        false
+    }
+}
+
+/// [`upscale`], recorded now on `list`.
+#[cfg(all(windows, feature = "dlss"))]
+fn upscale_now(list: &crate::host::HostList, up: &Upscale) {
+    const SHADER_READ: u32 = 0x40;
+    const UNORDERED: u32 = 0x8;
+    let t = |a: u64| -> This { a as This };
+    let (colour, output) = (t(up.colour), t(up.output));
+    let (Some(to), Some(from), Some(host)) = (
+        crate::resource::host_resource(output),
+        crate::resource::host_resource(colour),
+        crate::host::host(),
+    ) else {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| tracing::warn!("DLSS: the upscale's colour or output has no host copy; that output is not written"));
+        return;
+    };
+    ensure_state(list, colour, SHADER_READ);
+    ensure_state(list, output, UNORDERED);
+    let input = |a: u64| {
+        let r = t(a);
+        crate::resource::host_resource(r).inspect(|_| ensure_state(list, r, SHADER_READ))
+    };
+    let inputs = crate::dlss::Inputs {
+        colour: from,
+        depth: input(up.depth),
+        motion: input(up.motion),
+        exposure: input(up.exposure),
+        output: to,
+        jitter: up.jitter,
+        motion_scale: up.motion_scale,
+        render: up.render,
+        reset: up.reset,
+        pre_exposure: up.pre_exposure,
+        near: up.near,
+        far: up.far,
+        frame_ms: up.frame_ms,
+    };
+    #[cfg(feature = "diagnostics")]
+    crate::passtime::before_dispatch(&list.list, std::ptr::from_ref(list) as usize);
+    let done = crate::dlss::record(&host.device, &list.list, &inputs);
+    #[cfg(feature = "diagnostics")]
+    crate::passtime::after_op(&list.list, std::ptr::from_ref(list) as usize, "DLSS upscale");
+    if done {
+        crate::texture::host_written(output);
+    }
 }
 
 /// Moves a title texture's host copy to `state` in the list, if needed.

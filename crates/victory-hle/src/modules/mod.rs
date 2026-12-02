@@ -20,6 +20,8 @@ pub mod dsp;
 pub mod dstorage;
 #[cfg(windows)]
 pub mod files;
+// The title's FidelityFX upscale as DLSS (`VICTORY_UPSCALE=dlss`, from ProjectLeonida/mandy).
+pub mod ffx;
 pub mod gameinput;
 pub mod kernel;
 #[cfg(windows)]

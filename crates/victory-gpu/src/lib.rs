@@ -29,6 +29,9 @@ mod capture;
 // One frame captured with RenderDoc, `VICTORY_RENDERDOC=<renderdoc.dll>` (from NVIctory).
 #[cfg(all(windows, feature = "diagnostics"))]
 mod renderdoc;
+// NVIDIA DLSS Super Resolution for the title's FidelityFX upscale (`VICTORY_UPSCALE=dlss`, from ProjectLeonida/mandy).
+#[cfg(all(windows, feature = "dlss"))]
+mod dlss;
 // The in-game debugger, `VICTORY_DEBUGGER=<folder>` (from victory-corgi).
 #[cfg(all(windows, feature = "diagnostics"))]
 mod debugger;

@@ -29,6 +29,10 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# NVIDIA DLSS Super Resolution for the title's FidelityFX upscale (`VICTORY_UPSCALE=dlss`); needs
+# `VICTORY_DLSS_SDK` (the NVIDIA/DLSS checkout) at build time and `nvngx_dlss.dll` at run time
+# (`VICTORY_DLSS_DIR`, else beside the executable).
+dlss = ["victory-hle/dlss"]
 
 [lints]
 workspace = true

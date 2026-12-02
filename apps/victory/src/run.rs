@@ -114,6 +114,16 @@ pub fn run(
     }
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
+        // The FidelityFX loader's own entry points, for what the upscale
+        // dispatch that is ours passes on (`victory_hle::modules::ffx`).
+        if name.eq_ignore_ascii_case(victory_hle::modules::ffx::LOADER) {
+            if let Some(real) = dll.export("ffxDispatch") {
+                victory_hle::modules::ffx::set_real_dispatch(real);
+            }
+            if let Some(real) = dll.export("ffxCreateContext") {
+                victory_hle::modules::ffx::set_real_create(real);
+            }
+        }
         println!("title dll      {name} at {:#x}", dll.base());
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
         // The structure builder's own exports, for its wrappers
@@ -178,7 +188,54 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // `VICTORY_UPSCALE=dlss`: the title's upscale dispatch is ours
+    // (`victory_hle::modules::ffx`: DLSS Super Resolution where the card runs
+    // it, else the title's own) instead of its FidelityFX passes, which are
+    // slow translated on 32-lane hosts; the rest of that DLL stays the
+    // title's. The title upscales with FidelityFX on Series S, and on Series X
+    // when the loader makes it (`VICTORY_FIDELITYFX=1`, victory-loader's
+    // hooks.rs). From ProjectLeonida/mandy's run.rs.
+    struct TakeDispatch<'a>(&'a dyn victory_loader::ImportResolver, bool, bool);
+    impl victory_loader::ImportResolver for TakeDispatch<'_> {
+        fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+            let named = |wanted: &str| {
+                dll.eq_ignore_ascii_case(victory_hle::modules::ffx::LOADER)
+                    && matches!(symbol, victory_pe::ImportSymbol::Name { name, .. } if name == wanted)
+            };
+            if self.1 && named("ffxDispatch") {
+                return victory_loader::Resolution::Found {
+                    address: victory_hle::modules::ffx::dispatch_address(),
+                    provenance: victory_loader::Provenance::Hle,
+                };
+            }
+            // With the dispatch ours, the context is only asked its queries
+            // (the jitter sequence): made of the sizes the title's upscaler
+            // ships (`ffx::create`).
+            if self.1 && self.2 && named("ffxCreateContext") {
+                return victory_loader::Resolution::Found {
+                    address: victory_hle::modules::ffx::create_address(),
+                    provenance: victory_loader::Provenance::Hle,
+                };
+            }
+            self.0.resolve(dll, symbol)
+        }
+    }
+    let own_upscaler = std::env::var_os("VICTORY_OWN_UPSCALER").is_some_and(|v| v != "0");
+    let fidelityfx = victory_hle::console::current() == victory_hle::console::Console::SeriesS
+        || std::env::var_os("VICTORY_FIDELITYFX").is_some_and(|v| v == "1");
+    let take = victory_hle::modules::ffx::dlss_asked() && fidelityfx && !own_upscaler;
+    if take {
+        println!("upscale        the title's ffxDispatch is ours (VICTORY_UPSCALE=dlss)");
+    } else if victory_hle::modules::ffx::dlss_asked() {
+        println!(
+            "upscale        VICTORY_UPSCALE=dlss is not used: the title upscales with its own upscaler \
+             (Series X needs VICTORY_FIDELITYFX=1, and VICTORY_OWN_UPSCALER must be off)"
+        );
+    }
+    let has_create = dlls.iter().any(|(name, dll)| {
+        name.eq_ignore_ascii_case(victory_hle::modules::ffx::LOADER) && dll.export("ffxCreateContext").is_some()
+    });
+    show(&exe_name, image.bind_imports(&TakeDispatch(&with_dlls, take, has_create), policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
