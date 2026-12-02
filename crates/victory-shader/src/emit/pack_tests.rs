@@ -632,3 +632,64 @@ fn packing_times() {
         }
     }
 }
+
+/// Which of the title's compute programs `VICTORY_GROUP_PACK=4` packs, and why the others are not:
+/// every `*.compute.cdxil` of the folder `VICTORY_PACK_CENSUS` names (a `VICTORY_SHADER_SAVE`
+/// folder) translated on a host of 32-lane waves, packed or not. The programs named in
+/// `VICTORY_PACK_CENSUS_HOT` (hashes, comma-separated) get a line each. Not run by default:
+/// `cargo test -p victory-shader --lib -- --ignored --nocapture pack_census`.
+#[test]
+#[ignore = "a census over a folder of the title's programs"]
+fn pack_census() {
+    let Some(dir) = std::env::var_os("VICTORY_PACK_CENSUS") else {
+        eprintln!("VICTORY_PACK_CENSUS names no folder: nothing counted");
+        return;
+    };
+    let hot: Vec<String> = std::env::var("VICTORY_PACK_CENSUS_HOT")
+        .unwrap_or_default()
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let mut why: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
+    let (mut packed, mut by_k, mut failed, mut all) = (0usize, [0usize; 9], 0usize, 0usize);
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let packing = lower::TEST_GROUP_PACK.replace(Some(4));
+    for entry in std::fs::read_dir(&dir).expect("the census folder") {
+        let path = entry.expect("an entry").path();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(hash) = name.strip_suffix(".compute.cdxil") else {
+            continue;
+        };
+        all += 1;
+        let bytes = std::fs::read(&path).expect("the program");
+        let _ = lower::take_pack_why();
+        let line = match super::translate(&bytes) {
+            Ok(shader) => match packed_by(&shader) {
+                Some(k) => {
+                    packed += 1;
+                    by_k[k.min(8) as usize] += 1;
+                    format!("packed {k}")
+                }
+                None => {
+                    let w = lower::take_pack_why().unwrap_or("(none said)");
+                    *why.entry(w).or_default() += 1;
+                    format!("not packed: {w}")
+                }
+            },
+            Err(e) => {
+                failed += 1;
+                format!("not translated: {e}")
+            }
+        };
+        if hot.iter().any(|h| h == hash) {
+            eprintln!("HOT {hash}: {line}");
+        }
+    }
+    lower::TEST_GROUP_PACK.set(packing);
+    lower::TEST_HOST_WAVE.set(was);
+    eprintln!("{all} compute programs: {packed} packed (2: {}, 4: {}), {failed} not translated", by_k[2], by_k[4]);
+    for (w, n) in why {
+        eprintln!("  {n:6} not packed: {w}");
+    }
+}

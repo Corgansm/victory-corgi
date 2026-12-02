@@ -685,6 +685,14 @@ fn dropped(pipeline: usize) {
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
+/// Dispatches of packed programs run on the host so far (`VICTORY_GROUP_PACK`): direct ones,
+/// then indirect ones.
+static PACKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+pub(crate) fn packed() -> [u64; 2] {
+    [PACKED[0].load(Ordering::Relaxed), PACKED[1].load(Ordering::Relaxed)]
+}
+
 pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
 }
@@ -2834,6 +2842,7 @@ impl State {
                     // SAFETY: an open list; the root signature has the word.
                     unsafe { list.list.SetComputeRoot32BitConstant(pack.param, value, word) };
                 }
+                PACKED[0].fetch_add(1, Ordering::Relaxed);
                 host
             }
             None => [x, y, z],
@@ -4225,6 +4234,9 @@ impl State {
         // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if pack.is_some() {
+                PACKED[1].fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

@@ -47,6 +47,11 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn wanted() -> bool {
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
+    // `VICTORY_AB` can switch it: the turns of the A/B in place of its own.
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_CARD_AWAKE").is_some() {
+        return last != 0 && now + 1 < last + QUIET_MS && crate::ab::pick("VICTORY_CARD_AWAKE").unwrap_or(true);
+    }
     last != 0 && now + 1 < last + QUIET_MS && (mode() != Mode::ByTurns || now / TURN_MS % 2 == 1)
 }
 
@@ -63,10 +68,17 @@ enum Mode {
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
-        Ok("1") => Mode::On,
-        Ok("turns") => Mode::ByTurns,
-        _ => Mode::Off,
+    *MODE.get_or_init(|| {
+        // (an A/B that names it starts the loop, and its phases say when it runs: `wanted`)
+        #[cfg(feature = "diagnostics")]
+        if crate::ab::bit("VICTORY_CARD_AWAKE").is_some() {
+            return Mode::On;
+        }
+        match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
+            Ok("1") => Mode::On,
+            Ok("turns") => Mode::ByTurns,
+            _ => Mode::Off,
+        }
     })
 }
 
