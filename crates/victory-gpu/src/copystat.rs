@@ -871,6 +871,10 @@ fn log_memory() {
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()
     );
+    // The batched clamps' scratch buffers, shared or kept by their lists.
+    crate::host::batch_scratch_line();
+    // Shader writes declared over GPU read-only title memory.
+    crate::shadow::gpu_read_only_line();
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.

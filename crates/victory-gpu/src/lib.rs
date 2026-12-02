@@ -151,6 +151,8 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use inplace::set_shown_query;
 #[cfg(windows)]
+pub use shadow::title_memory_gpu_read_only;
+#[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,

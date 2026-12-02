@@ -939,8 +939,10 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            let vendor = crate::indirect::vendor(&device);
+            victory_shader::emit::set_host_rdna(vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
+            // (`VICTORY_HOST_FLOAT`: the card's own forms, checked on NVIDIA's.)
+            victory_shader::emit::set_host_nvidia(vendor == Some(0x10DE));
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -2122,6 +2124,105 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// Whether the scratch buffers of the batched clamps ([`HostList::batch_place`]) are shared
+/// by the lists (`VICTORY_BATCH_SCRATCH_POOL=0`: a list keeps every one it ever took for as
+/// long as it lives, as before; `VICTORY_AB` can name it). From ProjectLeonida/mandy
+/// (`LEONIDA_BATCH_SCRATCH_POOL`, GPL-3.0).
+///
+/// Such a buffer is 64 KiB of the card's own memory and holds the clamped records of eight
+/// batches. A list took one more whenever a recording had more batches than its buffers held,
+/// and kept them all from recording to recording; host lists are reset and handed to the next
+/// recording that asks (`crate::list::recycle`), so in time every list held as many as the
+/// heaviest recording it ever served, and nothing counted them. Leonida (RTX 4060 Ti, 1,589
+/// host lists alive): 50,000 such buffers, 3.0 GB, made after the world had loaded, until the
+/// card was full and textures were let go and made again for want of room; with the pool the
+/// card's uncounted memory 3,587 MB and rising -> 1,347 MB and level, host textures made again
+/// 1,700 -> 357. (Here: 2,266 host lists alive in a session over the card's budget.)
+///
+/// With the switch a list gives its buffers to a table when it is reset ([`give_batches`]) and
+/// a recording takes one from there before one is made, as lists share their scratch chunks
+/// ([`scratch_pool`]). A buffer in the table is nobody's and in the state the next recording
+/// expects: a list is reset only after its last submission has finished, and every recording
+/// leaves the buffers it used in the common state when it closes ([`HostList::batches_common`]).
+fn batch_pool() -> bool {
+    crate::toggled!("VICTORY_BATCH_SCRATCH_POOL")
+}
+
+/// The bytes of a scratch buffer of the batched clamps.
+const BATCH_SCRATCH: u64 = (BATCHES * crate::indirect::batch::JOBS * crate::indirect::batch::SLOT) as u64;
+
+/// The most such buffers kept while no list holds them: 64 MiB of the card's memory. What a
+/// reset gives back past that is let go, as all of a list's were when the list went.
+const SPARE_BATCHES_MOST: usize = 1024;
+
+/// A scratch buffer of the batched clamps no list holds.
+struct SpareBatch(ID3D12Resource);
+
+// SAFETY: a D3D12 resource (free-threaded) that nothing else names.
+unsafe impl Send for SpareBatch {}
+
+/// Those buffers ([`batch_pool`]).
+static SPARE_BATCHES: Mutex<Vec<SpareBatch>> = Mutex::new(Vec::new());
+
+/// Since the last memory line: scratch buffers of the batched clamps made, taken from the
+/// table, kept there at a list's reset, and let go there (the table full).
+static BATCH_SCRATCHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// How many of `given` scratch buffers a table takes that holds `kept` of at most `most`; the
+/// rest is let go.
+fn batches_kept(kept: usize, given: usize, most: usize) -> usize {
+    given.min(most.saturating_sub(kept))
+}
+
+/// A list is done with the scratch buffers of its batched clamps (it was reset after its
+/// submissions ran): kept for the next recordings ([`batch_pool`]).
+fn give_batches(mut buffers: Vec<ID3D12Resource>) {
+    if buffers.is_empty() {
+        return;
+    }
+    {
+        let mut spare = SPARE_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = batches_kept(spare.len(), buffers.len(), SPARE_BATCHES_MOST);
+        BATCH_SCRATCHES[2].fetch_add(kept as u64, Ordering::Relaxed);
+        BATCH_SCRATCHES[3].fetch_add((buffers.len() - kept) as u64, Ordering::Relaxed);
+        spare.extend(buffers.drain(..kept).map(SpareBatch));
+    }
+    // The rest is released outside the lock.
+    drop(buffers);
+}
+
+/// A scratch buffer for eight batches of clamped records, in the common state: one kept
+/// ([`SPARE_BATCHES`]) or a new one.
+fn take_batch_scratch() -> Option<ID3D12Resource> {
+    if batch_pool()
+        && let Some(SpareBatch(buffer)) = SPARE_BATCHES.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    {
+        BATCH_SCRATCHES[1].fetch_add(1, Ordering::Relaxed);
+        return Some(buffer);
+    }
+    BATCH_SCRATCHES[0].fetch_add(1, Ordering::Relaxed);
+    let made = host()?.uav_buffer(BATCH_SCRATCH)?;
+    name(&made, || format!("indirect batches {BATCH_SCRATCH:#x}"));
+    Some(made)
+}
+
+/// For the memory line: what [`batch_pool`] did since the last one, and what it keeps.
+pub(crate) fn batch_scratch_line() {
+    let b: Vec<u64> = BATCH_SCRATCHES.iter().map(|b| b.swap(0, Ordering::Relaxed)).collect();
+    let kept = SPARE_BATCHES.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "scratch buffers of batched clamps since the last memory line: {} made, {} taken from those kept; at their lists' \
+         resets {} kept and {} let go; {kept} kept now, {:.1} MB of the card's memory (VICTORY_BATCH_SCRATCH_POOL=0: a list \
+         keeps all it ever took, as before; now {})",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        (kept as u64 * BATCH_SCRATCH) as f64 / (1 << 20) as f64,
+        if batch_pool() { "on" } else { "off" }
+    );
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -6882,6 +6983,16 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        // The scratch buffers of its batched clamps, likewise: the next
+        // recording to ask takes them ([`batch_pool`]).
+        if batch_pool() {
+            let given = {
+                let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+                args.1 = 0;
+                std::mem::take(&mut args.0)
+            };
+            give_batches(given);
+        }
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -7788,10 +7899,7 @@ impl HostList {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
-            args.0.push(made);
+            args.0.push(take_batch_scratch()?);
         }
         args.1 += 1;
         // (Its first batch finds it as the recording before left it:
@@ -8176,8 +8284,6 @@ impl Split {
     }
 }
 
-/// The split of the preparing, per frame, for the frame-rate line.
-#[cfg(feature = "diagnostics")]
 /// Whether a step that writes title memory at a known place (a title's buffer
 /// copy, a copy at its place in a list) forgets only the copies refreshed ahead
 /// of the steps whose range it may change, the bytes at its place and wherever
@@ -8227,6 +8333,8 @@ fn written_places(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
     Some(places)
 }
 
+/// The split of the preparing, per frame, for the frame-rate line.
+#[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
     {
         let scoped: Vec<f64> = SCOPED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -9546,6 +9654,42 @@ struct Presenter {
     meter: Meter,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
+    /// ResizeBuffers, which may not change them.
+    tearing: bool,
+    /// Presents ask for that; off for the rest of the run once one such present is refused.
+    presents_tearing: bool,
+    /// A refused present was logged.
+    present_refused: bool,
+}
+
+/// Whether the swap chain lets a frame be shown as soon as it is presented, not at the screen's
+/// next refresh (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`; `VICTORY_TEARING=0`: not). Without it a
+/// window in front, which Windows then shows without its compositor ("independent flip"), has
+/// each frame wait for a refresh with two buffers: frame times rounded up to whole refreshes
+/// (KyleS98/VIctory-Neo 8fc2254: about 2 fps fewer than the same window behind another). On a
+/// G-SYNC or FreeSync screen nothing tears; on others a frame may. With `VICTORY_AB` naming
+/// `VICTORY_TEARING` (diagnostics builds) the presents ask for it in the phases it is on.
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    if std::env::var("VICTORY_TEARING").is_ok_and(|v| v.trim() == "0") {
+        return false;
+    }
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else { return false };
+    let mut allowed = windows::core::BOOL(0);
+    // SAFETY: a BOOL-sized answer for this feature.
+    let asked = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size_of_val(&allowed) as u32,
+        )
+    };
+    asked.is_ok() && allowed.as_bool()
+}
+
+/// The swap chain's flags for [`tearing`].
+fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// Makes the frame meter's lines (every second, and more every 5 s): on a
@@ -10006,7 +10150,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -10117,7 +10261,27 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let tear = p.presents_tearing && {
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::ab::pick("VICTORY_TEARING").unwrap_or(true)
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    true
+                }
+            };
+            let shown = p.swap_chain.Present(0, if tear { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            if shown.is_err() && tear {
+                // (Neo: a white window on an RTX 5070 at 1440p, presents that may tear not
+                // shown.) The rest of the run presents at the next refresh.
+                tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                p.presents_tearing = false;
+                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            } else if shown.is_err() && !p.present_refused {
+                p.present_refused = true;
+                tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -10144,6 +10308,8 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing = tearing(&factory);
+            tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -10155,6 +10321,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
@@ -10175,6 +10342,9 @@ impl Host {
                 meter: Meter::new(),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                tearing,
+                presents_tearing: tearing,
+                present_refused: false,
             })
         }
     }

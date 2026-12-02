@@ -169,6 +169,99 @@ pub(crate) fn cards() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
 }
 
+/// Title memory whose console protection gives the GPU access but not to write
+/// (`PAGE_GRAPHICS_NOACCESS`, `_READONLY`, `_EXECUTE`, `_EXECUTE_READ`; the title's 32-bit graphics heap has
+/// three such parts: 10 MB, 1 MB and its 27 MB of command and argument memory), as sorted `[start, end)`
+/// ([`title_memory_gpu_read_only`]). From ProjectLeonida/mandy (GPL-3.0).
+static GPU_READ_ONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+/// Whether [`GPU_READ_ONLY`] holds anything (looked at before its lock).
+static ANY_GPU_READ_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Since the last memory line: bytes shaders were declared to write in GPU read-only title memory,
+/// and of them those left out of the copy-back ([`gpu_ro_no_back`]).
+pub(crate) static GPU_RO_DECLARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The title asked for `[at, at + len)` with the GPU reading it only: on the console no shader writes
+/// there (a write would fault).
+pub fn title_memory_gpu_read_only(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut all = GPU_READ_ONLY.write().unwrap_or_else(|e| e.into_inner());
+    all.push((at as u64, (at as u64).saturating_add(len as u64)));
+    all.sort_unstable();
+    all.dedup();
+    ANY_GPU_READ_ONLY.store(true, Ordering::Relaxed);
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: of the region that starts at `at`): GPU read-only
+/// regions in it are forgotten.
+pub(crate) fn gpu_read_only_freed(at: usize, len: usize) {
+    if !ANY_GPU_READ_ONLY.load(Ordering::Relaxed) {
+        return;
+    }
+    let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
+    let mut all = GPU_READ_ONLY.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+    ANY_GPU_READ_ONLY.store(!all.is_empty(), Ordering::Relaxed);
+}
+
+/// Whether any GPU read-only regions are registered.
+pub(crate) fn any_gpu_read_only() -> bool {
+    ANY_GPU_READ_ONLY.load(Ordering::Relaxed)
+}
+
+/// The parts of `[start, end)` that lie in GPU read-only title memory, in order, cut to it and
+/// joined where they touch.
+fn gpu_read_only_parts(start: u64, end: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    if start >= end {
+        return out;
+    }
+    let all = GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner());
+    for &(from, to) in all.iter() {
+        if from >= end {
+            break;
+        }
+        if to <= start {
+            continue;
+        }
+        let part = (from.max(start), to.min(end));
+        match out.last_mut() {
+            Some(last) if last.1 >= part.0 => last.1 = last.1.max(part.1),
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
+/// Whether shader writes declared over GPU read-only title memory are left out of the copy-back
+/// (`VICTORY_GPU_READ_ONLY_NO_BACK`, on unless `0`; `VICTORY_AB` switches it by turns): the console
+/// cannot have a shader write there, so those bytes are not kept, compared, fetched or landed.
+/// Leonida, standing at the waterside (RTX 4060 Ti): 1,340 MB a frame were declared written there (the
+/// views bound for unordered access reach over the 32-bit heap's read-only parts), and in turns of 3 s
+/// the frame was 0.76 +-0.72 ms shorter with them left out. What it risks: the title changing a part's
+/// protection later (`VirtualProtect` may change the GPU bits; nothing here sees it), after which
+/// writes there would not come back.
+fn gpu_ro_no_back() -> bool {
+    crate::toggled!("VICTORY_GPU_READ_ONLY_NO_BACK")
+}
+
+/// For the memory line: the bytes declared written in GPU read-only title memory since the last one.
+pub(crate) fn gpu_read_only_line() {
+    let [declared, left] = [0, 1].map(|i| GPU_RO_DECLARED[i].swap(0, Ordering::Relaxed));
+    if declared == 0 && !any_gpu_read_only() {
+        return;
+    }
+    let regions = GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "shader writes declared over GPU read-only title memory since the last memory line: {} MB, {} MB of it left out \
+         of the copy-back ({regions} regions; VICTORY_GPU_READ_ONLY_NO_BACK=0: kept, as before)",
+        declared >> 20,
+        left >> 20
+    );
+}
+
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
 /// local VRAM budget (`DXGI_QUERY_VIDEO_MEMORY_INFO.Budget`), in bytes.
 ///
@@ -3375,6 +3468,30 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // The parts in title memory the console has the GPU read only: no shader writes there
+        // ([`gpu_ro_no_back`]).
+        if ANY_GPU_READ_ONLY.load(Ordering::Relaxed) && len > 0 {
+            let end = address.saturating_add(len);
+            let read_only = gpu_read_only_parts(address, end);
+            if !read_only.is_empty() {
+                let declared: u64 = read_only.iter().map(|&(from, to)| to - from).sum();
+                GPU_RO_DECLARED[0].fetch_add(declared, Ordering::Relaxed);
+                if gpu_ro_no_back() {
+                    GPU_RO_DECLARED[1].fetch_add(declared, Ordering::Relaxed);
+                    let mut at = address;
+                    for &(from, to) in &read_only {
+                        if from > at {
+                            list.defer_gpu_write(self, at as usize, (from - at) as usize);
+                        }
+                        at = at.max(to);
+                    }
+                    if at < end {
+                        list.defer_gpu_write(self, at as usize, (end - at) as usize);
+                    }
+                    return;
+                }
+            }
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 

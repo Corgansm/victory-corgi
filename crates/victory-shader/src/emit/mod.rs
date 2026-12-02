@@ -129,7 +129,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use link::{link_mesh, mesh_fits};
 pub use sampler::StaticSampler;
-pub use lower::{group_pack, host_settings, set_host_max_wave, set_host_rdna, take_pack_why, with_cascade_exact, with_trace};
+pub use lower::{group_pack, host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, take_pack_why, with_cascade_exact, with_trace};
 pub use rect::rect_list_gs;
 pub use shader::{
     DXR_BOTTOM, DXR_BOTTOM_WHOLE, DXR_ENTRIES, DXR_HASH, DXR_HASH_SHIFT, DXR_STRUCTURES, DXR_TOP, MEMORY_RUN,
@@ -259,6 +259,37 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
+/// same, each kept only where it gives the console's result to the bit on the
+/// card (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the
+/// legacy product then asks its factors whether one is 0 even where they are
+/// bounded ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
+/// [`rdna::FRACT`] (hosts that give 1.0). `VICTORY_HOST_FLOAT`: a set of those
+/// bits; unset: [`HOST_FLOAT_DEFAULT`], `0` none (as before). From
+/// readmet3xt-lab/foxhound 9b11fac5 by KyleS98/VIctory-Neo e23accf.
+///
+/// Measured there on an RTX 4070 SUPER (a night drive replayed turn by turn): in
+/// two of four replays the title's pipelines took 50.7 -> 40.3 and 44.4 -> 36.5 ms,
+/// `CS_GatherRaymarchedLocalLightsClassified30` (`1ac5f63486c4698b`) 5.0 -> 1.2
+/// and 3.3 -> 0.9 ms (MAX_MIN and MED3), the tiled lighting `TL_PS_NoDir`
+/// (`48e74d16cbfa45e3`) 4.1 -> 0.2 and 2.6 -> 0.2 ms (LEGACY with ZERO_SIGN); in
+/// the other two the old forms ran fast too. Neo, RTX 3090 Ti: the cell 33.2 ->
+/// 33.9 fps, the card's part of a long frame 9.0 -> 2.3 to 5.0 ms.
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
+    })
+}
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`host_float`] when unset.
+pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -274,6 +305,10 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
+    /// the product as it rounds elsewhere: no plain product of bounded
+    /// factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

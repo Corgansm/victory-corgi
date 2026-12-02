@@ -1052,6 +1052,14 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::host_float`]: its forms were checked on such a card only).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
@@ -1066,7 +1074,13 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::host_float()
+    } else {
+        0
+    }
 }
 
 /// Whether the console's legacy products take the shorter exact forms on
@@ -1166,15 +1180,48 @@ pub fn take_pack_why() -> Option<&'static str> {
     PACK_WHY.take()
 }
 
+/// `VICTORY_PACK_BARRIERS=1`: [`group_pack`] packs programs with group barriers too (the
+/// title's `s_barrier`, and the paired form's meetings around LDS). Every console group of a
+/// host group meets at each barrier with the others; the tail of the grid leaves first. D3D12
+/// leaves a barrier some threads of the group never reach undefined; NVIDIA's releases it when
+/// the threads it waits for have left (PTX `exit`), and counts arrivals at any barrier
+/// instruction, so groups that take their barriers in other places, or fewer of them, go on.
+/// Off by default: on other hosts the group may hang. Part of the translation (cache key).
+pub fn pack_barriers() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PACK_BARRIERS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PACK_BARRIERS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The dwords of group-shared memory a packed console group's slice takes: its own, rounded up
+/// to a power of two, so that an address past them can be wrapped inside the slice (the console
+/// reads 0 and drops writes there; unpacked, the host's end is past it, packed a neighbour's
+/// slice would be: ProjectLeonida/mandy found programs that reach past their allocation).
+fn pack_slice(dwords: u32) -> u32 {
+    if dwords == 0 { 0 } else { dwords.next_power_of_two() }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`pack_barriers`], for its thread only.
+    pub(super) static TEST_PACK_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// The console groups of a program run in the host groups of `Pack::k` of them (see
-/// [`group_pack`]); the host thread `t` of a group is the console thread `t % 32` of the group
-/// slot `t / 32`, and the group's number is the host group's, times `k`, plus the slot.
+/// [`group_pack`]); the host thread `t` of a group is the console thread `t % size` of the group
+/// slot `t / size`, and the group's number is the host group's, times `k`, plus the slot.
 struct Pack {
     k: u32,
-    /// The console group's shape (its product is 32).
+    /// Host threads of one console group: 32 or 64, the console group's own; in the paired
+    /// form, 32 for a group of one console wave of 64 (each host thread two console lanes).
+    size: u32,
+    /// The console group's shape (its sides powers of two).
     console: [u32; 3],
-    /// Dwords of group-shared memory of one console group: slot `s` has the dwords from `s` times
-    /// this.
+    /// Dwords of group-shared memory of one console group's slice ([`pack_slice`]: its own,
+    /// rounded up to a power of two): slot `s` has the dwords from `s` times this.
     lds: u32,
     /// The host thread's flat id in the group, once asked for.
     flat: Option<V>,
@@ -1617,59 +1664,69 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
-        // Console groups of 32 threads run several to a host group (`group_pack`), where nothing
-        // of the group is shared with another wave: no group barrier (the slices would have to
-        // meet in step, and the tail of the grid leaves before any barrier), and no console
-        // wave of 64 (`halves`, `exchange` and the paired form are for those). A 1-D host group
-        // on a host of 32-lane waves gives every wave a run of 32 consecutive ids.
+        // Console groups of 32 or 64 threads, and in the paired form groups of one console wave
+        // of 64, run several to a host group (`group_pack`), each in a slice of its own: no
+        // group-shared memory of the translation's (`halves`, `exchange` and its kin index it
+        // by the host group), and no group barrier unless `pack_barriers` (the slices meet at
+        // each other's, and the tail of the grid leaves before any). A 1-D host group on a host
+        // of 32-lane waves gives every wave a run of 32 consecutive ids, so every slice is
+        // whole waves.
         let mut pack = None;
         PACK_WHY.set(None);
         if let StageIo::Cs(cs) = x.native.io
             && group_pack() >= 2
         {
-            let found: Result<u32, &'static str> = (|| {
+            let found: Result<(u32, u32), &'static str> = (|| {
                 if counted {
                     return Err("a dispatch counted in threads");
                 }
-                if cs.threads.iter().product::<u32>() != 32 {
-                    return Err("a group of other than 32 threads");
+                let threads = cs.threads.iter().product::<u32>();
+                // the paired form: a group of one console wave of 64 (or part of one) is one
+                // host wave of 32, two console lanes a thread
+                let one_pair = paired && threads <= 64;
+                let size = if one_pair { 32 } else { threads };
+                if !matches!(size, 32 | 64) || !cs.threads.iter().all(|t| t.is_power_of_two()) {
+                    return Err("a group of other than 32 or 64 threads");
                 }
-                if x.native.wave64 {
-                    return Err("a console wave64 program");
-                }
+                // (a console wave64 program in host waves of 32 without the forms above shares
+                // nothing between its host waves, and the slices keep the host waves it has)
                 if host_max_wave() != 32 {
                     return Err("a host whose waves are not 32 lanes");
                 }
-                if insts().any(|i| i.name() == "s_barrier") {
+                if (insts().any(|i| i.name() == "s_barrier") || lds_meet.is_some()) && !pack_barriers() {
                     return Err("a group barrier");
                 }
-                if halves.is_some() || pair_sync.is_some() || exchange.is_some() || split_lds || lds_meet.is_some() {
+                if halves.is_some() || pair_sync.is_some() || exchange.is_some() || split_lds {
                     return Err("group-shared memory of the translation's own");
                 }
                 let mut k = group_pack();
-                // D3D12's 32 KiB of group-shared memory, and 64 K registers a group
-                while k > 1 && (k * s.lds_dwords > 8192 || k * 32 * u32::from(x.native.vgprs).max(1) > 32768) {
+                // D3D12's 32 KiB of group-shared memory, and 64 K registers a group (the
+                // paired form holds two console lanes in each host thread)
+                let lanes = if one_pair { 64 } else { size };
+                let slice = pack_slice(s.lds_dwords);
+                while k > 1 && (k * slice > 8192 || k * lanes * u32::from(x.native.vgprs).max(1) > 32768) {
                     k /= 2;
                 }
                 if k < 2 {
                     return Err("group-shared memory or registers for no more than one group");
                 }
-                Ok(k)
+                Ok((k, size))
             })();
             match found {
-                Ok(k) => {
+                Ok((k, size)) => {
                     pack = Some(Pack {
                         k,
+                        size,
                         console: cs.threads,
-                        lds: s.lds_dwords,
+                        lds: pack_slice(s.lds_dwords),
                         flat: None,
                         thread: [None; 3],
                         grid: None,
                         group: [None; 3],
                         base: None,
                     });
-                    s.threads = Some([32 * k, 1, 1]);
-                    s.lds_dwords *= k;
+                    s.threads = Some([size * k, 1, 1]);
+                    s.lds_dwords = pack_slice(s.lds_dwords) * k;
                 }
                 Err(why) => PACK_WHY.set(Some(why)),
             }
@@ -2986,7 +3043,7 @@ impl<'a> Lower<'a> {
     /// barrier), so whole waves may leave.
     fn pack_prelude(&mut self) {
         use super::shader::{PACK_FOLD, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y};
-        let k = self.pack.as_ref().expect("packed").k;
+        let (k, size) = self.pack.as_ref().map(|p| (p.k, p.size)).expect("packed");
         let original = self.s.entry;
         let gx = self.host_word(RootType::Other(USER_PACK_X), 0, k);
         let gy = self.host_word(RootType::Other(USER_PACK_Y), 0, k);
@@ -3002,8 +3059,8 @@ impl<'a> Lower<'a> {
         let number = m.bin(original, Bin::Add, hx, rows);
         let shift = m.i32(k.trailing_zeros());
         let first = m.bin(original, Bin::Shl, number, shift);
-        let five = m.i32(5);
-        let slot = m.bin(original, Bin::LShr, flat, five);
+        let bits = m.i32(size.trailing_zeros());
+        let slot = m.bin(original, Bin::LShr, flat, bits);
         let lin = m.bin(original, Bin::Add, first, slot);
         let runs = m.cmp(original, pred::IULT, lin, total);
         let (body, done) = (m.new_block(), m.new_block());
@@ -3024,19 +3081,20 @@ impl<'a> Lower<'a> {
         f
     }
 
-    /// Component `c` of the thread's id in its console group: the low five bits of the host
-    /// thread's flat id, taken apart by the console group's shape.
+    /// Component `c` of the thread's id in its console group: the host thread's flat id in its
+    /// slice (the low five or six bits), taken apart by the console group's shape. (Not in the
+    /// paired form, whose threads find their console lanes from the host lane.)
     fn pack_thread(&mut self, c: u8) -> V {
         let c = usize::from(c).min(2);
         if let Some(v) = self.pack.as_ref().and_then(|p| p.thread[c]) {
             return v;
         }
-        let console = self.pack.as_ref().expect("packed").console;
+        let (console, size) = self.pack.as_ref().map(|p| (p.console, p.size)).expect("packed");
         let flat = self.pack_flat();
         let e = self.s.entry;
-        let (k31, zero) = (self.s.m.i32(31), self.s.m.i32(0));
-        let local = self.s.m.bin(e, Bin::And, flat, k31);
-        // (every side divides 32: a power of two)
+        let (low, zero) = (self.s.m.i32(size - 1), self.s.m.i32(0));
+        let local = self.s.m.bin(e, Bin::And, flat, low);
+        // (every side divides the slice: a power of two)
         let below: u32 = console[..c].iter().product();
         let v = if console[c] == 1 {
             zero
@@ -3047,7 +3105,7 @@ impl<'a> Lower<'a> {
             } else {
                 local
             };
-            if below * console[c] >= 32 {
+            if below * console[c] >= size {
                 shifted
             } else {
                 let mask = self.s.m.i32(console[c] - 1);
@@ -3083,16 +3141,16 @@ impl<'a> Lower<'a> {
     }
 
     /// A packed program: the dword where this thread's console group's group-shared memory
-    /// begins (its slot, a host wave, times the console group's dwords).
+    /// begins (its slot, one or two host waves, times the console group's dwords).
     fn pack_lds_base(&mut self) -> Option<V> {
-        let (lds, base) = self.pack.as_ref().map(|p| (p.lds, p.base))?;
+        let (lds, base, size) = self.pack.as_ref().map(|p| (p.lds, p.base, p.size))?;
         if let Some(b) = base {
             return Some(b);
         }
         let flat = self.pack_flat();
         let e = self.s.entry;
-        let five = self.s.m.i32(5);
-        let slot = self.s.m.bin(e, Bin::LShr, flat, five);
+        let bits = self.s.m.i32(size.trailing_zeros());
+        let slot = self.s.m.bin(e, Bin::LShr, flat, bits);
         let width = self.s.m.i32(lds);
         let b = self.s.m.bin(e, Bin::Mul, slot, width);
         self.pack.as_mut().expect("packed").base = Some(b);
@@ -4558,20 +4616,31 @@ impl<'a> Lower<'a> {
     /// `0 ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let bits = host_rdna();
+        if bits & super::rdna::LEGACY != 0 {
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
+            if a == b {
+                // Never -0.
+                return self.s.m.bin(c, Bin::Mul, a, b);
             }
+            // With the hardware's zero kept (`ZERO_SIGN`, NVIDIA's forms), +0 exactly where a
+            // factor is 0: asked of the factors, not of the product (a product of two numbers
+            // that are not 0 may round to -0, and stays -0).
+            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
@@ -5131,7 +5200,11 @@ impl<'a> Lower<'a> {
             }
         } else if let Some(t) = self.s.threads.filter(|_| self.s.mesh.is_none()) {
             // the console's dispatch thread: group id times the group size plus the id in it
-            let console = t;
+            // (the console's group, which a packed or paired host group is not)
+            let console = match self.x.native.io {
+                StageIo::Cs(cs) => cs.threads,
+                _ => t,
+            };
             let on = self.s.m.i32(TRACE_THREAD);
             let mut sel = self.s.m.cmp(e, pred::EQ, mode, on);
             for (c, want) in [(0u8, x), (1, y), (2, z)] {
@@ -5398,7 +5471,8 @@ impl<'a> Lower<'a> {
     /// console lane being lowered, in the console's group (the host's is a row of half as
     /// many threads).
     fn thread_id(&mut self, c: u8) -> Val {
-        if self.pack.is_some() {
+        // (packed in the paired form: the host wave is the console's, as unpacked)
+        if self.pack.is_some() && self.twin.is_none() {
             return Val::I32(self.pack_thread(c));
         }
         if !self.console_lanes {
@@ -5880,9 +5954,15 @@ impl<'a> Lower<'a> {
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
-            // (packed: this console group's slice)
+            // (packed: this console group's slice; an address past the group's memory wraps
+            // inside the slice, a power of two, rather than reaching a neighbour's)
             let index = match l.pack_lds_base() {
-                Some(base) => l.s.m.bin(c, Bin::Add, index, base),
+                Some(base) => {
+                    let width = l.pack.as_ref().map_or(1, |p| p.lds);
+                    let low = l.s.m.i32(width - 1);
+                    let inside = l.s.m.bin(c, Bin::And, index, low);
+                    l.s.m.bin(c, Bin::Add, inside, base)
+                }
                 None => index,
             };
             let lds = l.s.lds();

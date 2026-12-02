@@ -1,4 +1,4 @@
-//! Console groups of 32 threads run several to a host group (`VICTORY_GROUP_PACK`,
+//! Console groups of 32 and 64 threads run several to a host group (`VICTORY_GROUP_PACK`,
 //! `lower::group_pack`): hand-written console programs translated unpacked and packed, run on the
 //! host GPU over the same console grids, and compared with what the console would store.
 //!
@@ -37,12 +37,14 @@ fn vgpr(n: u32) -> u32 {
     0x100 + n
 }
 
-/// A program of one console wave of 32 lanes with the group `shape`, the grid's X and Y counts
+/// A program of console waves of 32 lanes with the group `shape` (32 or 64 threads; one console
+/// wave of 64 with `wave64` set after), the grid's X and Y counts
 /// in s0 and s1, a raw UAV in the table, group ids in s6 to s8 and thread ids in v0 to v2.
 /// `lds`: dwords of group-shared memory, whose use `middle` makes (it runs before the store, with
 /// the group-id number in s18 and the thread id's x in v0, and leaves the third dword in v2).
 fn program(shape: [u32; 3], lds: u32, middle: &[u32]) -> NativeProgram {
     let lg = |n: u32| n.trailing_zeros();
+    let threads: u32 = shape.iter().product();
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0x3D << 26 | 0x02 << 18 | 12 << 6 | 2,
@@ -51,7 +53,7 @@ fn program(shape: [u32; 3], lds: u32, middle: &[u32]) -> NativeProgram {
         sop2(0, 16, 7, 16),            // s_add_u32 s16, s16, s7
         sop2(0x26, 16, 0, 16),         // s_mul_i32 s16, s16, s0
         sop2(0, 16, 6, 16),            // s_add_u32 s16, s16, s6: the group's number
-        sop2(0x1E, 17, inline(9), 16), // s_lshl_b32 s17, s16, 9: its 512 bytes of records
+        sop2(0x1E, 17, inline(4 + lg(threads)), 16), // s_lshl_b32 s17, s16, .: its records' bytes
         sop2(0x1E, 19, inline(10), 7), // s_lshl_b32 s19, s7, 10
         sop2(0x1E, 20, inline(20), 8), // s_lshl_b32 s20, s8, 20
         sop2(0x10, 18, 19, 6),         // s_or_b32 s18, s6, s19
@@ -194,21 +196,22 @@ fn packed_by(shader: &HostShader) -> Option<u32> {
 /// What the console stores for `grid` groups of `shape` threads: a record per thread, `extra`
 /// records of zeros past them.
 fn expected(shape: [u32; 3], grid: [u32; 3], extra: usize, neighbour: bool) -> Vec<u32> {
+    let threads: u32 = shape.iter().product();
     let mut out = Vec::new();
     for z in 0..grid[2] {
         for y in 0..grid[1] {
             for x in 0..grid[0] {
                 let sig = x | y << 10 | z << 20;
                 // (the records of the group: by thread index along x, then y, then z)
-                let mut group = vec![[0u32; 4]; 32];
-                for t in 0..32u32 {
+                let mut group = vec![[0u32; 4]; threads as usize];
+                for t in 0..threads {
                     let (tx, ty, tz) = (
                         t % shape[0],
                         t / shape[0] % shape[1],
                         t / shape[0] / shape[1],
                     );
                     // the neighbour is by thread x alone (the LDS program has a 1-D group)
-                    let third = if neighbour { sig + (tx + 1) % 32 } else { tz };
+                    let third = if neighbour { sig + (tx + 1) % threads } else { tz };
                     group[t as usize] = [tx, ty, third, sig];
                 }
                 out.extend(group.into_iter().flatten());
@@ -222,6 +225,11 @@ fn expected(shape: [u32; 3], grid: [u32; 3], extra: usize, neighbour: bool) -> V
 /// Runs `shader` over the console `grid` and returns the records (`extra` zeros' worth past the
 /// grid's) it stored.
 fn run(host: &Host, shader: &HostShader, grid: [u32; 3], extra: usize) -> Vec<u32> {
+    run_of(host, shader, grid, extra, 32)
+}
+
+/// [`run`] for console groups of `threads` threads.
+fn run_of(host: &Host, shader: &HostShader, grid: [u32; 3], extra: usize, threads: u32) -> Vec<u32> {
     let (root, pso) = host
         .compute_pipeline(shader)
         .expect("the host makes the pipeline");
@@ -250,7 +258,7 @@ fn run(host: &Host, shader: &HostShader, grid: [u32; 3], extra: usize) -> Vec<u3
         }
         None => grid,
     };
-    let total = (grid[0] * grid[1] * grid[2]) as usize * 32 + extra;
+    let total = (grid[0] * grid[1] * grid[2] * threads) as usize + extra;
     let out = host
         .dispatch(
             &root,
@@ -321,9 +329,13 @@ fn a_packed_program_names_its_grid_and_the_group_size_the_console_has() {
     assert_eq!(packed_by(&unpacked), None);
     assert_ne!(shader.dxil, unpacked.dxil);
     // the shapes the program is not made for are left as they are
+    // (a group of 64: two console waves, a slice of two host waves)
+    let wide = translate(&program([8, 8, 1], 0, &[]), 4).expect("translated");
+    assert_eq!(packed_by(&wide), Some(4));
     for (shape, why) in [
-        ([64, 1, 1], "a group of other than 32 threads"),
-        ([16, 1, 1], "a group of other than 32 threads"),
+        ([16, 1, 1], "a group of other than 32 or 64 threads"),
+        ([128, 1, 1], "a group of other than 32 or 64 threads"),
+        ([12, 8, 1], "a group of other than 32 or 64 threads"),
     ] {
         let mut native = program(shape, 0, &[]);
         let StageIo::Cs(cs) = &mut native.io else {
@@ -334,11 +346,11 @@ fn a_packed_program_names_its_grid_and_the_group_size_the_console_has() {
         assert_eq!(packed_by(&shader), None);
         assert_eq!(lower::take_pack_why(), Some(why));
     }
-    // a console wave of 64, and a program with a group barrier
-    let mut wave64 = program([32, 1, 1], 0, &[]);
+    // a console wave of 64 in host waves of 32 (not the paired form): its host waves as they were
+    let mut wave64 = program([64, 1, 1], 0, &[]);
     wave64.wave64 = true;
-    assert_eq!(packed_by(&translate(&wave64, 4).expect("translated")), None);
-    assert_eq!(lower::take_pack_why(), Some("a console wave64 program"));
+    assert_eq!(packed_by(&translate(&wave64, 4).expect("translated")), Some(4));
+    // a program with a group barrier
     let mut barrier = program([32, 1, 1], 0, &[0xBF8A_0000]); // s_barrier
     barrier.vgprs = 16;
     assert_eq!(
@@ -346,6 +358,11 @@ fn a_packed_program_names_its_grid_and_the_group_size_the_console_has() {
         None
     );
     assert_eq!(lower::take_pack_why(), Some("a group barrier"));
+    // which `VICTORY_PACK_BARRIERS` packs
+    let was = lower::TEST_PACK_BARRIERS.replace(Some(true));
+    let packed = packed_by(&translate(&barrier, 4).expect("translated"));
+    lower::TEST_PACK_BARRIERS.set(was);
+    assert_eq!(packed, Some(4));
 }
 
 #[test]
@@ -490,6 +507,113 @@ fn a_packed_program_reads_the_lanes_of_its_own_console_group() {
     }
 }
 
+/// [`neighbours`] for a group of `threads` (32 or 64) in one row, whose console waves meet at a
+/// group barrier between the write and the read: the next thread's dword may be another wave's.
+fn neighbours_met(threads: u32) -> Vec<u32> {
+    vec![
+        vop2(0x1A, 9, 0, inline(2)), // v_lshlrev_b32 v9, 2, v0
+        vop2(0x25, 4, 0, vgpr(3)),   // v_add_nc_u32 v4, v3, v0
+        0x36 << 26 | 0x0D << 18,
+        4 << 8 | 9,                                // ds_write_b32 v9, v4
+        vop2(0x25, 10, 0, inline(1)),              // v_add_nc_u32 v10, 1, v0
+        vop2(0x1B, 10, 10, inline(threads - 1)),   // v_and_b32 v10, threads - 1, v10
+        vop2(0x1A, 10, 10, inline(2)),             // v_lshlrev_b32 v10, 2, v10
+        0xBF8C_C07F,                               // s_waitcnt lgkmcnt(0)
+        0xBF8A_0000,                               // s_barrier
+        0x36 << 26 | 0x36 << 18,
+        8 << 24 | 10,                    // ds_read_b32 v8, v10
+        0xBF8C_C07F,                     // s_waitcnt lgkmcnt(0)
+        0x7E00_0200 | 2 << 17 | vgpr(8), // v_mov_b32 v2, v8
+    ]
+}
+
+#[test]
+fn a_packed_group_of_two_console_waves_runs_as_the_console_runs_it() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    for (shape, wave64) in [
+        ([64, 1, 1], false),
+        ([8, 8, 1], false),
+        ([16, 4, 1], false),
+        ([4, 4, 4], false),
+        ([64, 1, 1], true),
+        ([8, 8, 1], true),
+    ] {
+        let mut native = program(shape, 0, &[]);
+        native.wave64 = wave64;
+        let plain = translate(&native, 0).expect("translated");
+        for k in [2, 4, 8] {
+            let packed = translate(&native, k).expect("translated");
+            assert_eq!(packed_by(&packed), Some(k));
+            for grid in [[1, 1, 1], [3, 1, 1], [7, 1, 1], [33, 1, 1], [3, 5, 2]] {
+                let want = expected(shape, grid, 64, false);
+                assert_eq!(run_of(&host, &plain, grid, 64, 64), want, "unpacked, {shape:?} wave64 {wave64}, {grid:?}");
+                assert_eq!(run_of(&host, &packed, grid, 64, 64), want, "packed {k}, {shape:?} wave64 {wave64}, {grid:?}");
+            }
+        }
+    }
+}
+
+/// `VICTORY_PACK_BARRIERS`: console groups that meet at a group barrier, packed, on the hardware
+/// device: every group reads what its own threads wrote past the barrier, in grids whose last
+/// host group has slices that leave before it. (On a host whose barriers wait for threads that
+/// have left this hangs: the switch is for NVIDIA's.)
+#[test]
+fn packed_groups_meet_at_their_barriers_and_the_tail_leaves() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let was = lower::TEST_PACK_BARRIERS.replace(Some(true));
+    for threads in [32u32, 64] {
+        let native = program([threads, 1, 1], threads, &neighbours_met(threads));
+        let plain = translate(&native, 0).expect("translated");
+        for k in [2, 4, 8] {
+            let packed = translate(&native, k).expect("translated");
+            assert_eq!(packed_by(&packed), Some(k));
+            for grid in [[1, 1, 1], [5, 1, 1], [4, 3, 1], [9, 1, 2]] {
+                let want = expected([threads, 1, 1], grid, 32, true);
+                assert_eq!(run_of(&host, &plain, grid, 32, threads), want, "unpacked {threads}, {grid:?}");
+                assert_eq!(run_of(&host, &packed, grid, 32, threads), want, "packed {k} of {threads}, {grid:?}");
+            }
+        }
+    }
+    // the paired form: one console wave64 group a host wave, its LDS met around (`lds_meet`)
+    let mut native = program([64, 1, 1], 64, &neighbours_met(64));
+    native.wave64 = true;
+    let plain = lower::with_paired_lanes(|| translate(&native, 0)).expect("translated");
+    for k in [2, 4] {
+        let packed = lower::with_paired_lanes(|| translate(&native, k)).expect("translated");
+        assert_eq!(packed_by(&packed), Some(k), "{:?}", lower::take_pack_why());
+        for grid in [[1, 1, 1], [5, 1, 1], [4, 3, 1], [9, 1, 2]] {
+            let want = expected([64, 1, 1], grid, 32, true);
+            assert_eq!(run_of(&host, &plain, grid, 32, 64), want, "paired, {grid:?}");
+            assert_eq!(run_of(&host, &packed, grid, 32, 64), want, "paired packed {k}, {grid:?}");
+        }
+    }
+    lower::TEST_PACK_BARRIERS.set(was);
+}
+
+/// The paired form: a console wave64 group of 64 threads, each host thread two console lanes,
+/// one host wave a group; packed, several such waves to a host group.
+#[test]
+fn a_packed_paired_wave64_group_runs_as_the_console_runs_it() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    for shape in [[64, 1, 1], [8, 8, 1]] {
+        let mut native = program(shape, 0, &[]);
+        native.wave64 = true;
+        let plain = lower::with_paired_lanes(|| translate(&native, 0)).expect("translated");
+        for k in [2, 4] {
+            let packed = lower::with_paired_lanes(|| translate(&native, k)).expect("translated");
+            assert_eq!(packed_by(&packed), Some(k), "{:?}", lower::take_pack_why());
+            for grid in [[1, 1, 1], [3, 1, 1], [7, 1, 1], [3, 5, 2]] {
+                let want = expected(shape, grid, 64, false);
+                assert_eq!(run_of(&host, &plain, grid, 64, 64), want, "paired, {shape:?}, {grid:?}");
+                assert_eq!(run_of(&host, &packed, grid, 64, 64), want, "paired packed {k}, {shape:?}, {grid:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_grid_of_a_dispatch_is_divided_and_the_threads_find_their_groups() {
     assert_eq!(pack_grid([1, 1, 1], 4), ([1, 1, 1], [1, 1, 1]));
@@ -603,7 +727,8 @@ fn packing_times() {
     };
     eprintln!("timed on {card}");
     const REPEATS: u32 = 200;
-    for shape in [[32, 1, 1], [8, 4, 1]] {
+    for shape in [[32, 1, 1], [8, 4, 1], [8, 8, 1]] {
+        let threads: u32 = shape.iter().product();
         let native = program(shape, 0, &[]);
         let shaders: Vec<_> = [0, 2, 4, 8]
             .map(|k| (k, translate(&native, k).expect("translated")))
@@ -618,7 +743,7 @@ fn packing_times() {
                 let mut best = f64::MAX;
                 for _ in 0..3 {
                     super::host::TIME_REPEATS.set(Some((REPEATS, 0.0)));
-                    let got = run(&host, shader, grid, 0);
+                    let got = run_of(&host, shader, grid, 0, threads);
                     let (_, us) = super::host::TIME_REPEATS.take().expect("timed");
                     assert!(got == want, "packed {k}, shape {shape:?}, grid {grid:?}");
                     best = best.min(us);
@@ -653,6 +778,12 @@ fn pack_census() {
         .collect();
     let mut why: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
     let (mut packed, mut by_k, mut failed, mut all) = (0usize, [0usize; 9], 0usize, 0usize);
+    // `VICTORY_PACK_CENSUS_VALIDATE=1`: every packed translation through dxil.dll's validator too
+    let mut checker = std::env::var_os("VICTORY_PACK_CENSUS_VALIDATE")
+        .is_some_and(|v| v == "1")
+        .then(|| validator::Validator::load(validator::Validator::default_path().as_deref()).ok())
+        .flatten();
+    let (mut valid, mut invalid) = (0usize, Vec::new());
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let packing = lower::TEST_GROUP_PACK.replace(Some(4));
     for entry in std::fs::read_dir(&dir).expect("the census folder") {
@@ -669,6 +800,12 @@ fn pack_census() {
                 Some(k) => {
                     packed += 1;
                     by_k[k.min(8) as usize] += 1;
+                    if let Some(v) = checker.as_mut() {
+                        match v.validate(&mut shader.dxil.clone()) {
+                            Ok(()) => valid += 1,
+                            Err(e) => invalid.push(format!("{hash}: {}", e.lines().next().unwrap_or(""))),
+                        }
+                    }
                     format!("packed {k}")
                 }
                 None => {
@@ -689,6 +826,12 @@ fn pack_census() {
     lower::TEST_GROUP_PACK.set(packing);
     lower::TEST_HOST_WAVE.set(was);
     eprintln!("{all} compute programs: {packed} packed (2: {}, 4: {}), {failed} not translated", by_k[2], by_k[4]);
+    if checker.is_some() {
+        eprintln!("  validator: {valid} packed translations valid, {} refused", invalid.len());
+        for line in invalid.iter().take(20) {
+            eprintln!("  REFUSED {line}");
+        }
+    }
     for (w, n) in why {
         eprintln!("  {n:6} not packed: {w}");
     }

@@ -3410,6 +3410,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     #[cfg(feature = "diagnostics")]
     probe::forget(at, len);
+    // (GPU read-only regions in it are forgotten: `shadow::gpu_read_only_freed`.)
+    if crate::shadow::any_gpu_read_only() {
+        let bytes = if len != 0 || at == 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::shadow::gpu_read_only_freed(at, bytes);
+    }
     // (With no length, the pages of the allocation stay marked: a range of
     // the next memory there that the kernel answers for clears them.)
     watched_again(at, len);

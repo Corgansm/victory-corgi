@@ -192,8 +192,26 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // Memory the console has the GPU read only, where no shader writes
+    // (`VICTORY_GPU_READ_ONLY_NO_BACK`; ProjectLeonida/mandy).
+    #[cfg(windows)]
+    if !at.is_null() && gpu_read_only(asked) {
+        victory_gpu::title_memory_gpu_read_only(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// The console's GPU access bits of a protection (`PAGE_GRAPHICS_NOACCESS` 0x800, `_READONLY`
+/// 0x1000, `_READWRITE` 0x2000, `_EXECUTE` 0x4000, `_EXECUTE_READ` 0x8000, `_EXECUTE_READWRITE`
+/// 0x10000), and of them those that let it write.
+const GPU_ACCESS: u32 = 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
+const GPU_WRITES: u32 = 0x2000 | 0x1_0000;
+
+/// Whether the console's protection `protect` has the GPU reach the memory without writing it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gpu_read_only(protect: u32) -> bool {
+    protect & GPU_ACCESS != 0 && protect & GPU_WRITES == 0
 }
 
 /// What the title asks its memory to be (the console's protection, with the
@@ -1964,6 +1982,22 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_read_only_protections() {
+        // (ProjectLeonida/mandy's cases: the title's 32-bit heap's five parts and no access)
+        for (protect, read_only) in [
+            (0x1004, true),  // CPU read-write, GPU read-only
+            (0x1404, true),  // write-combined, GPU read-only
+            (0x8404, true),  // write-combined, GPU execute-read
+            (0x801, true),   // no access either side
+            (0x2404, false), // garlic: GPU read-write
+            (0x2004, false), // cached, GPU read-write
+            (0x4, false),    // no GPU bits: not the console's graphics memory
+        ] {
+            assert_eq!(super::gpu_read_only(protect), read_only, "{protect:#x}");
+        }
+    }
+
     use super::*;
 
     fn query(address: *const c_void) -> BasicInformation {

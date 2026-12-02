@@ -247,13 +247,25 @@ fn windows() -> bool {
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
+///
+/// With `VICTORY_AB` naming `VICTORY_INDIRECT_BATCH` (diagnostics builds), 2 in the phases it is
+/// on and 1 in the others, unless the variable is `0`. A batch the form 2 left open past a
+/// dispatch closes at the title's next wait in either form.
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
+    let asked = *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
         _ => 1,
-    })
+    });
+    #[cfg(feature = "diagnostics")]
+    if asked != 0 {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_INDIRECT_BATCH")) {
+            return if crate::ab::on(bit) { 2 } else { 1 };
+        }
+    }
+    asked
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
