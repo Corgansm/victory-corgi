@@ -4246,6 +4246,60 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
+    /// `a * b + add` with the console's legacy product (`v_mac_legacy_f32`,
+    /// `v_mad_legacy_f32`), the same bits as [`Self::legacy_mul`] and then
+    /// the sum, written so the product and the sum can be one host
+    /// multiply-add, as plain ones are: where a factor is 0 the result is
+    /// `add + 0`, else the sum. Before, the selection stood between the
+    /// product and the sum, and each legacy multiply-add was a product, a
+    /// selection and one or two sums in a row (heavy compute programs were
+    /// 13-16% faster with plain products, `VICTORY_LEGACY_PLAIN`, run
+    /// 20261129-172639 against 173857).
+    ///
+    /// Why the bits are the same: with a factor 0 the console's sum is
+    /// `+0 + add`, which is `add + 0`. Otherwise it is `p + add` where `p`
+    /// is the host's product (or, in the short form for one finite factor,
+    /// `(p + 0) + add`, which is `p + (add + 0)`: the two differ only in the
+    /// sign of a zero, and only where both `p` and `add` are -0, where both
+    /// give +0).
+    fn legacy_mad(&mut self, a: V, b: V, add: V) -> V {
+        let c = self.cur;
+        // (`VICTORY_SHADER_OPT` without [`super::bitcode::opt::SUMS`]: the
+        // product, then the sum, as before.)
+        if host_rdna() & super::rdna::LEGACY != 0
+            || legacy_plain()
+            || super::shader_opt() & super::bitcode::opt::SUMS == 0
+        {
+            let m = self.legacy_mul(a, b);
+            return self.s.m.bin(c, Bin::Add, m, add);
+        }
+        let short = legacy_short();
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let zero = self.s.m.f32(0);
+        let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
+        let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
+        if short && a == b {
+            return self.s.m.bin(c, Bin::Add, m, add);
+        }
+        if short && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+            // No selection to move: the product and a sum for the sign.
+            let p = self.s.m.bin(c, Bin::Add, m, zero);
+            return self.s.m.bin(c, Bin::Add, p, add);
+        }
+        let plus = self.s.m.bin(c, Bin::Add, add, zero);
+        if short && (fa || fb) {
+            let finite = if fa { a } else { b };
+            let z = self.s.m.cmp(c, pred::OEQ, finite, zero);
+            let sum = self.s.m.bin(c, Bin::Add, m, plus);
+            return self.s.m.select(c, z, plus, sum);
+        }
+        let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+        let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        let z = self.s.m.bin(c, Bin::Or, az, bz);
+        let sum = self.s.m.bin(c, Bin::Add, m, add);
+        self.s.m.select(c, z, plus, sum)
+    }
+
     /// `0 ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
@@ -9102,21 +9156,18 @@ impl<'a> Lower<'a> {
                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
-                    _ => {
-                        let m = self.legacy_mul(a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
-                    }
+                    _ => self.legacy_mad(a, bb, acc),
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(a, bb)
+                let r = if name == "v_mad_legacy_f32" {
+                    self.legacy_mad(a, bb, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                    self.s.m.bin(c, Bin::Add, m, cc)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {

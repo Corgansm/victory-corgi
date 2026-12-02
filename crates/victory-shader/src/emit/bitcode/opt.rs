@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
+    Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
 };
 
@@ -47,6 +47,11 @@ pub const REUSE: u32 = 4;
 pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
+/// A sum with a console legacy product (`lower.rs` `legacy_mul`: a
+/// selection of +0 or the host's product) as one selection of two sums, so
+/// the host can make the product and the sum one multiply-add
+/// ([`Module::contract_sums`]).
+pub const SUMS: u32 = 128;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
@@ -61,7 +66,7 @@ pub const FIRST: u32 = 32;
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | SUMS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
@@ -247,9 +252,113 @@ impl Module {
                 }
             }
         }
+        if passes & SUMS != 0 {
+            self.contract_sums();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+    }
+
+    /// Sums of the console's legacy products, which the lowering writes as
+    /// `select(zero factor, +0, a * b)` (or that plus +0, for the sign of a
+    /// zero, or `a * b + 0` where both factors are finite): `L + c` becomes
+    /// `select(zero factor, c + 0, a * b + c)` (`a * b + (c + 0)` for the
+    /// forms with the +0; `a * b + (c + 0)` without a selection for the
+    /// last). The host then joins the product and its sum into one
+    /// multiply-add, as it does plain ones, and the selection is last
+    /// instead of between them: the products of the title's heavy compute
+    /// programs (and their sums) are most of what plain products made 13-16%
+    /// faster (`VICTORY_LEGACY_PLAIN`).
+    ///
+    /// The same bits: with a zero factor the sum was `+0 + c`, and `c + 0`
+    /// is that sum. Otherwise it was `a * b + c`; for the forms with the
+    /// +0, `(p + 0) + c` against `p + (c + 0)`, which differ only in the
+    /// sign of a zero, only where `p` and `c` are both -0, and both give +0
+    /// there. Only a selection or sum read by this sum alone is taken apart
+    /// (one read elsewhere would keep it and add two instructions).
+    fn contract_sums(&mut self) -> bool {
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(j) = v {
+                        uses[j as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(j), ..)) = blk.term {
+                uses[j as usize] += 1;
+            }
+        }
+        let float = |m: &Self, ty: Ty| m.types[ty.0 as usize] == TypeDef::Float;
+        let plus_zero = |m: &Self, v: V| m.float_k(v).is_some_and(|k| k.to_bits() == 0);
+        let product = |m: &Self, v: V| match v {
+            V::Inst(j) => matches!(m.insts[j as usize].op, Op::Bin(Bin::Mul, _, _)) && float(m, m.insts[j as usize].ty),
+            _ => false,
+        };
+        // `select(z, +0, p)` read once: (z, p, the +0).
+        let chosen = |m: &Self, v: V| -> Option<(V, V, V)> {
+            let V::Inst(j) = v else { return None };
+            match m.insts[j as usize].op {
+                Op::Select(z, k, p) if uses.get(j as usize) == Some(&1) && plus_zero(m, k) && product(m, p) => Some((z, p, k)),
+                _ => None,
+            }
+        };
+        // A legacy product read by one sum: the zero test if any, the host's
+        // product, the +0, and whether the form adds the +0 for the sign.
+        let legacy = |m: &Self, v: V| -> Option<(Option<V>, V, V, bool)> {
+            if let Some((z, p, k)) = chosen(m, v) {
+                return Some((Some(z), p, k, false));
+            }
+            let V::Inst(j) = v else { return None };
+            let Op::Bin(Bin::Add, x, k) = m.insts[j as usize].op else { return None };
+            if uses.get(j as usize) != Some(&1) || !plus_zero(m, k) || !float(m, m.insts[j as usize].ty) {
+                return None;
+            }
+            if let Some((z, p, _)) = chosen(m, x) {
+                return Some((Some(z), p, k, true));
+            }
+            product(m, x).then_some((None, x, k, true))
+        };
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut out = Vec::with_capacity(body.len());
+            for i in body {
+                let inst = &self.insts[i as usize];
+                let rewrite = match inst.op {
+                    Op::Bin(Bin::Add, x, y) if float(self, inst.ty) && x != y => {
+                        legacy(self, x).map(|l| (l, y)).or_else(|| legacy(self, y).map(|l| (l, x)))
+                    }
+                    _ => None,
+                };
+                let Some(((z, p, k, signed), c)) = rewrite else {
+                    out.push(i);
+                    continue;
+                };
+                let ty = self.insts[i as usize].ty;
+                let mut new = |m: &mut Self, op: Op| {
+                    let n = m.insts.len() as u32;
+                    m.insts.push(Inst { ty, op });
+                    out.push(n);
+                    V::Inst(n)
+                };
+                let plus = new(self, Op::Bin(Bin::Add, c, k));
+                let sum = if signed || z.is_none() { Op::Bin(Bin::Add, p, plus) } else { Op::Bin(Bin::Add, p, c) };
+                self.insts[i as usize].op = match z {
+                    Some(z) => {
+                        let sum = new(self, sum);
+                        Op::Select(z, plus, sum)
+                    }
+                    None => sum,
+                };
+                out.push(i);
+                changed = true;
+            }
+            self.blocks[b].body = out;
+        }
+        changed
     }
 
     /// Per function: what a call of it does.
@@ -2181,6 +2290,107 @@ mod tests {
         }
         g.k.m.terminate(g.cur, Term::Ret);
         g.k.m
+    }
+
+    /// [`SUMS`]: every form of a legacy product the lowering writes, and its
+    /// sum, give the same bits after the pass as before (a NaN as a NaN),
+    /// for zeros of both signs, infinities, NaNs, products that round to a
+    /// zero, and ordinary values, in every place.
+    fn legacy_sums() -> (Module, usize) {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let f32t = k.m.float();
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let input = k.m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let (b, writes) = (k.b, k.writes);
+        let m = &mut k.m;
+        let load = |m: &mut Module, n: u32| {
+            let (x, y) = (m.i32(n), m.i32(0));
+            let v = m.call(b, input, vec![x, y]);
+            m.cast(b, Cast::Bitcast, v, f32t)
+        };
+        let (a, f, c) = (load(m, 0), load(m, 1), load(m, 2));
+        let zero = m.f32(0);
+        let store = |m: &mut Module, at: u32, v: V| {
+            let i = m.cast(b, Cast::Bitcast, v, i32t);
+            let at = m.i32(at);
+            m.call(b, writes, vec![at, i]);
+        };
+        // Two factors that may be anything: L + c, and c + L.
+        for (at, left) in [(0, true), (1, false)] {
+            let p = m.bin(b, Bin::Mul, a, f);
+            let (az, fz) = (m.cmp(b, pred::OEQ, a, zero), m.cmp(b, pred::OEQ, f, zero));
+            let z = m.bin(b, Bin::Or, az, fz);
+            let l = m.select(b, z, zero, p);
+            let r = if left { m.bin(b, Bin::Add, l, c) } else { m.bin(b, Bin::Add, c, l) };
+            store(m, at, r);
+        }
+        // One finite factor: the selection, then +0 for the sign.
+        let p = m.bin(b, Bin::Mul, a, f);
+        let z = m.cmp(b, pred::OEQ, a, zero);
+        let l = m.select(b, z, zero, p);
+        let l = m.bin(b, Bin::Add, l, zero);
+        let r = m.bin(b, Bin::Add, l, c);
+        store(m, 2, r);
+        // Two finite factors: the product and +0.
+        let p = m.bin(b, Bin::Mul, a, f);
+        let l = m.bin(b, Bin::Add, p, zero);
+        let r = m.bin(b, Bin::Add, l, c);
+        store(m, 3, r);
+        // A selection read twice is left as it is.
+        let p = m.bin(b, Bin::Mul, a, f);
+        let z = m.cmp(b, pred::OEQ, f, zero);
+        let l = m.select(b, z, zero, p);
+        let r = m.bin(b, Bin::Add, l, c);
+        store(m, 4, r);
+        store(m, 5, l);
+        m.terminate(b, Term::Ret);
+        (k.m, b)
+    }
+
+    #[test]
+    fn legacy_sums_keep_their_bits() {
+        let (plain, b) = legacy_sums();
+        let (mut summed, _) = legacy_sums();
+        summed.optimise(SUMS | DEAD);
+        let selects_of_sums = summed.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| matches!(summed.insts[i as usize].op, Op::Select(_, V::Inst(t), _) if matches!(summed.insts[t as usize].op, Op::Bin(Bin::Add, _, _))))
+            .count();
+        assert_eq!(selects_of_sums, 3, "the three selections read once by a sum");
+        let values = [
+            0.0f32,
+            -0.0,
+            1.5,
+            -2.25,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            1e-30,
+            -1e-30,
+            f32::MAX,
+        ];
+        let same = |x: u64, y: u64| {
+            let (x, y) = (f32::from_bits(x as u32), f32::from_bits(y as u32));
+            x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan()
+        };
+        for &x in &values {
+            for &y in &values {
+                for &z in &values {
+                    let inputs = [x.to_bits(), y.to_bits(), z.to_bits()];
+                    let (want, got) = (run(&plain, &inputs), run(&summed, &inputs));
+                    assert_eq!(want.len(), got.len());
+                    for (w, g) in want.iter().zip(&got) {
+                        assert_eq!(w.0, g.0);
+                        assert!(
+                            w.1.len() == g.1.len() && w.1.iter().zip(&g.1).enumerate().all(|(n, (p, q))| if n == 1 { same(*p, *q) } else { p == q }),
+                            "{x:?} * {y:?} + {z:?}: {w:?} against {g:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
