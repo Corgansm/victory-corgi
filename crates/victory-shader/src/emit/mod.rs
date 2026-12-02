@@ -626,8 +626,29 @@ fn pairs_for(c: &Container) -> bool {
 ///   (`docs/findings.md`, runs d33/d34) found its approximate form drew the player's cap
 ///   black in sunlight, as if in shadow, and the paired form lit it.
 ///
+/// - The decals' tile classification (log hash
+///   1f1fbd86759b3da2), one indirect dispatch a frame. Its exact form with group barriers
+///   ("without skips, scalars followed") cost 4.0 ms of the card's frame at 1286x723
+///   (run 20261202-024804) and 4.6 ms at 2560x1440 (run 20261202-031819) on the RTX 3080
+///   Ti. Leonida (ProjectLeonida/mandy `play-nvidia.ps1`, `LEONIDA_PAIRED_FOR`, runs
+///   pf0/pf1/ds) measured its paired form at 0.03 ms against 2.9, the decals there as
+///   without it.
+/// - log hash be6ce5d849d51127, exact with group barriers here as well: 2.0 ms at
+///   2560x1440 (run 20261202-031819); in Leonida's paired list.
+/// - `CS_ProjDecalResolve_Vectorized` (log hash c4183d3cbee28e8e): approximate here
+///   (half-waves on their own), 1.2 ms at 2560x1440; Leonida measured 0.46 ms approximate
+///   against 0.07 paired (run d39), the frames alike.
+///
+/// These are tried paired before any form that costs group barriers, not only before
+/// the approximate ones.
+///
 /// `VICTORY_PAIRED_KNOWN=0` turns the list off (part of the shader cache's key).
-const PAIRED_KNOWN: [&str; 1] = ["ee48bcb1aac85b7a51a61c237a4e104b"];
+const PAIRED_KNOWN: [&str; 4] = [
+    "ee48bcb1aac85b7a51a61c237a4e104b",
+    "4998aad07454015985960a4e1f566785",
+    "5e9fcef8720eceee9ccd9aa1ee0b1a8a",
+    "40b353b4a749119569f7ad67d67f2932",
+];
 
 /// Whether container `c` is one of [`PAIRED_KNOWN`] (and the list is on).
 fn paired_known(c: &Container) -> bool {
@@ -800,6 +821,15 @@ fn emit_forms(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                // A program known to draw right paired and to cost less so ([`PAIRED_KNOWN`]):
+                // paired before the exact forms that cost group barriers.
+                if pairs_on() && paired_known(c) {
+                    let again = paired(c, native, p, io, res);
+                    report("paired lanes, known, before the forms with group barriers", &again);
+                    if again.is_ok() {
+                        return again;
+                    }
+                }
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
