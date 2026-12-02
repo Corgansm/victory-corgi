@@ -7953,7 +7953,7 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -7983,7 +7983,7 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -8178,7 +8178,71 @@ impl Split {
 
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
+/// Whether a step that writes title memory at a known place (a title's buffer
+/// copy, a copy at its place in a list) forgets only the copies refreshed ahead
+/// of the steps whose range it may change, the bytes at its place and wherever
+/// else the title shows their pages. On; `VICTORY_COPY_SCOPED=0` forgets all of
+/// them, as before (`VICTORY_AB` can switch it). Only with the submission's one
+/// asking (`crate::watch::once`): what a later refresh would find otherwise is
+/// what that asking and the write's own note (`crate::watch::wrote`) say, and
+/// for the copies left alone they say nothing new.
+///
+/// Every such step forgot all of them ([`Batch::title_written`]): the
+/// refreshes behind it were gathered, asked about and flushed again, each
+/// flush a fork and join of the helper threads, for copies whose bytes it
+/// cannot have changed. A step that runs our code (`Step::Run`) writes where
+/// is not known, and still forgets all of them. From ProjectLeonida/mandy
+/// 1d22590b (ubiquitarianism, GPL-3.0): RX 6800, Series X, in turns of 4 s
+/// from a new game, the frame -2.2 ms (+-1.0) median, -2.5 (+-1.2) mean.
+/// Here (RTX 3080 Ti, i9-14900K, 1440p to 4K with DLSS, the card some 93 %
+/// busy; run 20261202-042542, turns of 6 s, 6 cycles in the world): -0.7 ms
+/// (+-0.5); some 1,800 copies refreshed ahead kept a frame, 11 forgotten.
+fn copy_scoped() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_COPY_SCOPED") {
+        return on && crate::watch::once();
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_SCOPED").is_none_or(|v| v != "0")) && crate::watch::once()
+}
+
+/// Since the last frame-rate line, of steps that wrote title memory with
+/// copies refreshed ahead ([`copy_scoped`]): those that kept some (a forgetting
+/// of all of them not made), the copies kept, those that forgot all of them
+/// as the place was shown at too many others, and the copies forgotten.
+static SCOPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The title memory a write of `[at, at + len)` may change, in order and
+/// joined: those bytes, and every 64 KiB page at another address that shows
+/// one of their pages; `None` if that is more than a few pages (then any).
+fn written_places(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+    const MOST: usize = 256;
+    let end = at.checked_add(len)?;
+    let others = crate::inplace::shown_anywhere_else(at, end, MOST)?;
+    let mut places = Vec::with_capacity(1 + others.len());
+    join_ranges(
+        &mut places,
+        std::iter::once((at, end)).chain(others.into_iter().map(|page| (page, page.saturating_add(crate::watch::PAGE)))),
+    );
+    Some(places)
+}
+
 fn split_line(frames: f64) {
+    {
+        let scoped: Vec<f64> = SCOPED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        if copy_scoped() || scoped.iter().any(|&n| n > 0.0) {
+            tracing::info!(
+                "title writes of the steps per frame (VICTORY_COPY_SCOPED is {}): {:.0} forgot only the copies refreshed ahead that they \
+                 touch (a forgetting of all of them not made), {:.0} copies kept, {:.0} forgotten; {:.0} forgot all of them (shown at too \
+                 many places)",
+                if copy_scoped() { "on" } else { "off" },
+                scoped[0],
+                scoped[1],
+                scoped[3],
+                scoped[2],
+            );
+        }
+    }
     {
         let k: Vec<f64> = STEP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -8656,6 +8720,40 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// [`Batch::title_written`] before a step that writes title memory
+    /// `[at, at + len)` and nothing else (a title's buffer copy, a copy at its
+    /// place): with [`copy_scoped`] only the copies refreshed ahead whose range
+    /// that write may change are refreshed again by the steps behind it.
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        if !copy_scoped() {
+            self.title_written();
+            return;
+        }
+        self.flush();
+        self.textures.clear();
+        self.forget_ahead(written_places(at, len).as_deref());
+    }
+
+    /// The copies refreshed ahead whose range touches `places` (in order,
+    /// joined) are not any more; all of them if `places` is `None`.
+    fn forget_ahead(&mut self, places: Option<&[(usize, usize)]>) {
+        let Some(places) = places else {
+            if !self.ahead.is_empty() {
+                SCOPED[2].fetch_add(1, Ordering::Relaxed);
+            }
+            self.ahead.clear();
+            return;
+        };
+        if self.ahead.is_empty() {
+            return;
+        }
+        let before = self.ahead.len();
+        self.ahead.retain(|_, &mut (from, to)| !touches(places, from, to));
+        SCOPED[0].fetch_add(1, Ordering::Relaxed);
+        SCOPED[1].fetch_add(self.ahead.len() as u64, Ordering::Relaxed);
+        SCOPED[3].fetch_add((before - self.ahead.len()) as u64, Ordering::Relaxed);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -10679,6 +10777,46 @@ mod refresh_tests {
 
     const PAGE: usize = 64 << 10;
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// `VICTORY_COPY_SCOPED`: a title write forgets the copies refreshed ahead
+    /// whose range it touches, and keeps the others; a refresh of a kept one is
+    /// not gathered again, one of a forgotten one is. Without a place known,
+    /// all are forgotten. (Leonida 1d22590b's test.)
+    #[test]
+    fn a_scoped_title_write_keeps_the_copies_it_does_not_touch() {
+        let data = memory(4 * PAGE);
+        let region = title(4 * PAGE, false);
+        // SAFETY: inside the test's memory.
+        let copy = |i: usize| Shadow::unbacked((region + i * PAGE) as u64, unsafe { data.add(i * PAGE) }, PAGE as u64, false);
+        let (a, b, c) = (copy(0), copy(1), copy(2));
+        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
+        let mut batch = Batch::default();
+        batch.front = true;
+        for s in [&a, &b, &c] {
+            let start = s.span().0 as usize;
+            batch.ahead.insert(key(s), (start, start + PAGE));
+        }
+        // A write of 16 bytes in the middle of b's range.
+        let places = super::written_places(region + PAGE + 100, 16).expect("no views here");
+        batch.forget_ahead(Some(&places));
+        let mut kept: Vec<usize> = batch.ahead.keys().copied().collect();
+        kept.sort_unstable();
+        let mut want = vec![key(&a), key(&c)];
+        want.sort_unstable();
+        assert_eq!(kept, want);
+        // One that ends where a's range begins touches nothing.
+        batch.forget_ahead(Some(&[(region - 16, region)]));
+        assert_eq!(batch.ahead.len(), 2);
+        // Behind the write: a's refresh is known done, b's is gathered.
+        batch.add(&a, region + 10, 100);
+        batch.add(&b, region + PAGE + 10, 100);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &b));
+        batch.refreshes.clear();
+        batch.index.clear();
+        batch.forget_ahead(None);
+        assert!(batch.ahead.is_empty());
+    }
 
     /// Title memory for the tests (never given back: copies of it stay in
     /// the guards): write-watched, or a view of a section.

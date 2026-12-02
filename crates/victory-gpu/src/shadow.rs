@@ -3040,6 +3040,37 @@ mod parts_tests {
 }
 
 #[cfg(test)]
+mod quick_window_tests {
+    use super::*;
+
+    /// A window this thread remembers is given while neither table changed,
+    /// and not once a window was taken out of [`LOOSE`] or a buffer changed.
+    #[test]
+    fn a_remembered_window_is_forgotten_when_a_table_changes() {
+        let mut bytes = vec![0u8; 4096];
+        let shadow = Shadow::unbacked(0x7_0000_0000, bytes.as_mut_ptr(), 4096, false);
+        let (address, len) = (0x7_0000_0100, 64);
+        let counts = table_counts();
+        FOUND_WINDOWS.with(|f| {
+            let mut f = f.borrow_mut();
+            f.resize_with(found_most(), || (0, 0, (0, 0), std::sync::Weak::new()));
+            f[found_at(address, len)] = (address, len, counts, Arc::downgrade(&shadow));
+        });
+        let got = found_window(address, len, counts).expect("remembered");
+        assert!(Arc::ptr_eq(&got, &shadow));
+        assert_eq!(shadow.asked[0].load(Ordering::Relaxed), address, "the ask is noted as `loose` notes it");
+        assert!(found_window(address, len + 1, counts).is_none(), "another ask");
+        drop(loose_taking());
+        assert!(found_window(address, len, counts).is_none(), "a window was let go since");
+        let counts = table_counts();
+        FOUND_WINDOWS.with(|f| f.borrow_mut()[found_at(address, len)].2 = counts);
+        assert!(found_window(address, len, counts).is_some());
+        drop(buffers());
+        assert!(found_window(address, len, counts).is_none(), "a buffer changed since");
+    }
+}
+
+#[cfg(test)]
 mod stale_tests {
     use super::*;
 
@@ -3133,7 +3164,7 @@ pub(crate) fn let_go_idle() {
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = loose_taking();
         if map.is_empty() {
             return;
         }
@@ -5160,7 +5191,9 @@ fn found_most() -> usize {
 
 /// Since the last frame line: asks answered from a thread's own memory of
 /// them, and asks that went to the tables.
-pub(crate) static LOOKUPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The third: of those that went to the tables, asks outside buffers
+/// answered from the thread's memory of windows ([`quick_windows`]).
+pub(crate) static LOOKUPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// An ask (address, bytes), the count of changes it was answered at, and the
 /// answer.
@@ -5250,7 +5283,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = loose_taking();
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
@@ -5329,6 +5362,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         return Some(shadow);
     }
     LOOKUPS[1].fetch_add(1, Ordering::Relaxed);
+    // Read before either table is (a change since makes the answer old).
+    let counts = (quick && quick_windows()).then(table_counts);
+    if let Some(counts) = counts
+        && let Some(shadow) = found_window(address, len, counts)
+    {
+        LOOKUPS[2].fetch_add(1, Ordering::Relaxed);
+        return Some(shadow);
+    }
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
@@ -5344,7 +5385,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose_remembered(address, len, end, any, counts);
             }
         }
     }
@@ -5358,7 +5399,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose_remembered(address, len, end, any, counts);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -5631,26 +5672,119 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// What [`loose`] notes of an ask of a window it hands out: when it was
+/// last asked for, the range asked of it, and the asks without a size.
+fn note_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
+    // (Read first: the lines are shared by all recording threads.)
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    if unsized_ask {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a thread also remembers what its asks for memory outside buffers
+/// found: off (`VICTORY_QUICK_FIND_WINDOWS=1` on; `VICTORY_AB` can switch
+/// it), and only on the 4 MiB grid without tails: with finer windows the
+/// answer depends on the other windows ([`fine`]).
+///
+/// [`FOUND`] holds buffers only: an ask outside every buffer (some 26,000 to
+/// 47,000 a frame here, a third of all) walked up to 64 buffers under their
+/// read lock, then took the windows' lock. The answer is kept while neither
+/// table has changed ([`BUFFERS_CHANGED`], [`LOOSE_CHANGED`]), by the same
+/// rule as [`found`]. From ProjectLeonida/mandy (ubiquitarianism, GPL-3.0),
+/// itself after gmanka/victory 32be36d: RX 6800, two sessions from a new
+/// game in turns of 4 s, the frame -2.4 and -0.9 ms median. Here (RTX 3080
+/// Ti, i9-14900K, Series X, 1440p to 4K with DLSS, the card some 93 % busy;
+/// run 20261202-042542, turns of 6 s beside `VICTORY_COPY_SCOPED`, 6 cycles
+/// in the world): +0.4 ms (+-1.1), nothing; 17,000 of the 28,000 asks a
+/// frame that went to the tables answered from the memory. Off until a
+/// frame the card does not set shows it.
+fn quick_windows() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_QUICK_FIND_WINDOWS") {
+        return on && !fine();
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_FIND_WINDOWS").is_some_and(|v| v == "1")) && !fine()
+}
+
+/// How often [`LOOSE`] was taken to lose a window (before it is looked at).
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// [`LOOSE`] to take a window out of. As [`buffers`]: the count goes up once
+/// the lock is held and before anything is looked at, so a thread that took
+/// an answer out of its memory and finds the count as it was has an answer
+/// from before the window was counted as held by nobody else. (Adding a
+/// window changes no answer given: on the whole grid a cell has one.)
+fn loose_taking() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Arc<Shadow>>> {
+    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+    map
+}
+
+/// An ask (address, bytes), the two counts it was answered at, and the answer.
+type FoundWindow = (u64, u64, (u64, u64), std::sync::Weak<Shadow>);
+
+thread_local! {
+    /// The answers of [`lookup`] that were windows ([`quick_windows`]), by
+    /// the same hash as [`FOUND`].
+    static FOUND_WINDOWS: std::cell::RefCell<Vec<FoundWindow>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The two counts: of [`BUFFERS`] and of [`LOOSE`].
+fn table_counts() -> (u64, u64) {
+    (BUFFERS_CHANGED.load(Ordering::SeqCst), LOOSE_CHANGED.load(Ordering::SeqCst))
+}
+
+/// What this thread remembers of an ask of memory outside buffers, if
+/// neither table changed since `counts` (read before the ask was looked at).
+fn found_window(address: u64, len: u64, counts: (u64, u64)) -> Option<Arc<Shadow>> {
+    let shadow = FOUND_WINDOWS.with(|f| {
+        let f = f.borrow();
+        let (a, n, at, shadow) = f.get(found_at(address, len))?;
+        ((*a, *n, *at) == (address, len, counts)).then(|| shadow.upgrade()).flatten()
+    })?;
+    // As `found`: whoever takes a map to let a copy go that nobody holds
+    // finds it held now, or had counted before.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if table_counts() != counts {
+        return None;
+    }
+    // As `loose` notes an ask of a window it hands out.
+    note_ask(&shadow, address, address.saturating_add(len.max(1)), len <= 1);
+    Some(shadow)
+}
+
+/// `loose`, and a window it gives is remembered ([`quick_windows`]) at
+/// `counts`, which were read before the tables were looked at.
+fn loose_remembered(address: u64, len: u64, end: u64, any: bool, counts: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
+    let shadow = loose(address, end, len <= 1, any)?;
+    if let Some(counts) = counts.filter(|_| shadow.window) {
+        FOUND_WINDOWS.with(|f| {
+            let mut f = f.borrow_mut();
+            if f.is_empty() {
+                f.resize_with(found_most(), || (0, 0, (0, 0), std::sync::Weak::new()));
+            }
+            f[found_at(address, len)] = (address, len, counts, Arc::downgrade(&shadow));
+        });
+    }
+    Some(shadow)
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let note = |shadow: &Shadow| note_ask(shadow, address, end, unsized_ask);
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -5809,15 +5943,18 @@ pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
 /// Nothing while there are none.
 pub(crate) fn exact_line(frames: f64) {
-    let [quick, tables] = [0, 1].map(|i| LOOKUPS[i].swap(0, Ordering::Relaxed));
+    let [quick, tables, windows] = [0, 1, 2].map(|i| LOOKUPS[i].swap(0, Ordering::Relaxed));
     if quick + tables > 0 {
         tracing::info!(
             "asks for a buffer's host copy per frame (VICTORY_QUICK_FIND, {} slots a thread): \
-             {:.0} answered from the thread's own memory ({:.1} %), {:.0} went to the tables' lock",
+             {:.0} answered from the thread's own memory ({:.1} %), {:.0} went to the tables' lock; of those, {:.0} were \
+             windows the thread remembered (VICTORY_QUICK_FIND_WINDOWS is {})",
             found_most(),
             quick as f64 / frames,
             100.0 * quick as f64 / (quick + tables).max(1) as f64,
-            tables as f64 / frames
+            tables as f64 / frames,
+            windows as f64 / frames,
+            if quick_windows() { "on" } else { "off" },
         );
     }
     let [asked, made] = [0, 1].map(|i| EXACT_STATS[i].swap(0, Ordering::Relaxed));

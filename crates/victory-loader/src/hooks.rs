@@ -393,6 +393,7 @@ pub(crate) unsafe fn live_render_scale(base: usize, hash: &blake3::Hash) -> bool
         return false;
     }
     let file = std::path::PathBuf::from(file);
+    forget_last_render(&file);
     std::thread::Builder::new().name("victory-live-render-size".into()).spawn(move || render_size_loop(base, &file)).is_ok()
 }
 
@@ -405,10 +406,31 @@ unsafe fn word(base: usize, rva: usize) -> u32 {
     unsafe { std::ptr::read_volatile((base + rva) as *const u32) }
 }
 
-fn render_size_loop(base: usize, file: &std::path::Path) {
+/// `<file>.render`.
+fn render_file_of(file: &std::path::Path) -> std::path::PathBuf {
     let mut render_file = file.to_path_buf().into_os_string();
     render_file.push(".render");
-    let render_file = std::path::PathBuf::from(render_file);
+    std::path::PathBuf::from(render_file)
+}
+
+/// Takes away the sizes the last run wrote (`<file>.render`) before this run
+/// writes its own. The live menus take the scale those sizes make as the
+/// slider's start and write it into the file, for the next start: read from
+/// the last run's sizes, a run that crashed at 3840x2160 (run
+/// 20261202-042508) set 1.0 for the run after the next one, which rendered
+/// Series X at 1.0 through FidelityFX and stopped at the title's
+/// render-target pool breakpoint (+0x2219650, run 20261202-042956).
+fn forget_last_render(file: &std::path::Path) {
+    let render_file = render_file_of(file);
+    match std::fs::remove_file(&render_file) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(error = %e, file = %render_file.display(), "the last run's render sizes could not be taken away"),
+    }
+}
+
+fn render_size_loop(base: usize, file: &std::path::Path) {
+    let render_file = render_file_of(file);
     let mut said = [0u32; 6];
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -523,6 +545,23 @@ mod tests {
     fn odd_scales_patch_only_the_own_upscaler() {
         assert_eq!(render_scale_patches(0, 0.55, true, false).len(), 2);
         assert_eq!(render_scale_patches(0, 0.5, false, false).len(), 2);
+    }
+
+    /// The last run's sizes go before this run writes its own: the live
+    /// menus would take their scale as this run's.
+    #[test]
+    fn the_last_runs_render_sizes_are_taken_away() {
+        let dir = std::env::temp_dir().join(format!("victory-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("live-settings.txt");
+        let render = render_file_of(&file);
+        assert_eq!(render, dir.join("live-settings.txt.render"));
+        std::fs::write(&render, "3840 2160 3840 2160 3840 2160").unwrap();
+        forget_last_render(&file);
+        assert!(!render.exists());
+        // Nothing there: nothing to do.
+        forget_last_render(&file);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
