@@ -84,6 +84,7 @@ fn build() -> [u8; 32] {
             "VICTORY_NAN_EXACT",
             "VICTORY_PAIRS_FIRST",
             "VICTORY_PAIRED_ONLY",
+            "VICTORY_PAIRED_KNOWN",
             "VICTORY_LEGACY_SHORT",
             "VICTORY_LEGACY_PLAIN",
         ] {

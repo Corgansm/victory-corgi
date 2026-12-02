@@ -614,6 +614,30 @@ fn pairs_for(c: &Container) -> bool {
     only.iter().any(|o| digest.starts_with(o.as_str()))
 }
 
+/// Programs that take the paired form before any approximate one in every run, by
+/// DXBC digest, with what was measured of each. Unlike `VICTORY_PAIRS_FIRST` (every
+/// program an approximate form takes, which drew black blocks on the water on an RTX
+/// 5090 Laptop), these are known to draw right paired and to cost less:
+///
+/// - `CS_GenerateShadowMasks_HairOnly` (log hash 0a5ecfee6b79e13b). Its approximate form
+///   ("local waves, any mask, without early-outs") cost 5 to 29 ms of the card's frame
+///   in the opening cutscene on an RTX 3080 Ti (VICTORY_PASS_TIMES windows, run
+///   20261201-225950); paired, 0.07 to 0.35 ms (run 20261201-231405). Leonida
+///   (`docs/findings.md`, runs d33/d34) found its approximate form drew the player's cap
+///   black in sunlight, as if in shadow, and the paired form lit it.
+///
+/// `VICTORY_PAIRED_KNOWN=0` turns the list off (part of the shader cache's key).
+const PAIRED_KNOWN: [&str; 1] = ["ee48bcb1aac85b7a51a61c237a4e104b"];
+
+/// Whether container `c` is one of [`PAIRED_KNOWN`] (and the list is on).
+fn paired_known(c: &Container) -> bool {
+    if std::env::var_os("VICTORY_PAIRED_KNOWN").is_some_and(|v| v == "0") {
+        return false;
+    }
+    let digest: String = c.digest.iter().map(|b| format!("{b:02x}")).collect();
+    PAIRED_KNOWN.contains(&digest.as_str())
+}
+
 /// Whether console wave64 compute programs may take the paired form ([`paired`]):
 /// `VICTORY_WAVE_PAIRS=0` turns it off (a test can choose for its own thread).
 fn pairs_on() -> bool {
@@ -763,7 +787,7 @@ fn emit_forms(
         // where their approximate forms had run clean for half an hour. The paired form
         // stays for the programs no other form takes (`emit_any`).
         let exactly = |approximate: Result<(HostShader, Option<u32>), ShaderError>| {
-            if pairs_on() && pairs_first() && pairs_for(c) {
+            if pairs_on() && ((pairs_first() && pairs_for(c)) || paired_known(c)) {
                 let again = paired(c, native, p, io, res);
                 report("paired lanes, before an approximate form", &again);
                 if again.is_ok() {
@@ -1374,6 +1398,16 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    /// The known paired programs are named by whole DXBC digests as `paired_known` writes
+    /// them (32 lowercase hex digits), so that none can match by accident or never match.
+    #[test]
+    fn paired_known_digests_are_whole() {
+        for d in super::PAIRED_KNOWN {
+            assert_eq!(d.len(), 32, "{d}");
+            assert!(d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{d}");
+        }
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
