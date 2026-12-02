@@ -614,6 +614,126 @@ fn pairs_for(c: &Container) -> bool {
     only.iter().any(|o| digest.starts_with(o.as_str()))
 }
 
+/// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
+/// depth and stencil tests (and the depth write) run before the program, as
+/// HLSL's `[earlydepthstencil]` asks.
+pub(crate) const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+/// `DB_SHADER_CONTROL`'s Z_EXPORT_ENABLE, STENCIL_TEST_VAL_EXPORT_ENABLE and
+/// STENCIL_OP_VAL_EXPORT_ENABLE: the program writes depth or stencil.
+const DEPTH_STENCIL_EXPORT: u32 = 0b111;
+
+#[cfg(test)]
+thread_local! {
+    /// [`early_depth`] for the tests of one thread.
+    static EARLY_DEPTH_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A pixel program whose console code tests depth and stencil before it runs
+/// ([`DEPTH_BEFORE_SHADER`]) gets D3D12's early depth-stencil test too (the
+/// DXIL shader flag ForceEarlyDepthStencil). On; `VICTORY_EARLY_DEPTH=0`
+/// leaves every program with the late test, as before. From
+/// ProjectLeonida/mandy f3394041 (GPL-3.0), itself after
+/// trustno1-coder/VIctory-NVIDIA 41b4a05.
+///
+/// Without it the host tests after the program wherever the program writes
+/// to unordered views or discards: those writes land for pixels the depth
+/// test then rejects, and every hidden pixel of such a program is shaded.
+/// 3,023 of the title's 12,101 pixel programs ask for the early test
+/// (Leonida's count; none of them writes depth or stencil), among them the
+/// transparent passes' first programs (`PS_AlphaPrepass` and the like),
+/// whose unordered views `PS_AlphaVelocityDepthResolve` turns into the
+/// scene's depth and motion vectors: glass behind a wall gave the wall's
+/// pixels the depth of what lies behind them.
+///
+/// Part of the translation: the shader cache keys on it
+/// (`victory-gpu`'s `shader_cache.rs`).
+pub fn early_depth() -> bool {
+    #[cfg(test)]
+    if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
+
+/// What a pixel program gets of its console code's early depth test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyDepth {
+    /// The console tests after the program (or it is no pixel program).
+    NotAsked,
+    /// D3D12's early test ([`early_depth`] on).
+    Given,
+    /// The late test: [`early_depth`] is off.
+    Off,
+    /// The late test: the program writes depth or stencil, which the early
+    /// test would not take.
+    Exports,
+}
+
+/// [`EarlyDepth`] of a pixel program with `db_shader_control` and these
+/// outputs, with [`early_depth`] `on`.
+pub(crate) fn early_depth_of(db_shader_control: u32, outputs: &[container::SigElement], on: bool) -> EarlyDepth {
+    if db_shader_control & DEPTH_BEFORE_SHADER == 0 {
+        EarlyDepth::NotAsked
+    } else if db_shader_control & DEPTH_STENCIL_EXPORT != 0
+        // SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_StencilRef.
+        || outputs.iter().any(|o| (17..=20).contains(&o.kind))
+    {
+        EarlyDepth::Exports
+    } else if on {
+        EarlyDepth::Given
+    } else {
+        EarlyDepth::Off
+    }
+}
+
+#[cfg(test)]
+mod early_depth_tests {
+    use super::container::SigElement;
+    use super::{EARLY_DEPTH_FOR_TESTS, EarlyDepth, early_depth, early_depth_of};
+
+    /// Which pixel programs keep the console's early depth test: those whose
+    /// `DB_SHADER_CONTROL` asks for it and that write neither depth nor
+    /// stencil, with the switch on. (After Leonida f3394041.)
+    #[test]
+    fn early_depth_is_given_where_the_console_tests_before_the_program() {
+        let el = |kind| SigElement {
+            name: "X".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let target = [el(16)];
+        // The four values the title's pixel programs ask for it with.
+        for asked in [0x1450, 0x1050, 0x1010, 0x1410] {
+            assert_eq!(early_depth_of(asked, &target, true), EarlyDepth::Given);
+            assert_eq!(early_depth_of(asked, &target, false), EarlyDepth::Off);
+        }
+        // Early Z then late Z alone is the hardware's choice, not the title's.
+        for not_asked in [0, 0x10, 0x50, 0x70, 0x200, 0x450] {
+            assert_eq!(early_depth_of(not_asked, &target, true), EarlyDepth::NotAsked);
+        }
+        // A depth or stencil export keeps the late test.
+        let glass = 0x1450;
+        assert_eq!(early_depth_of(glass | 1, &target, true), EarlyDepth::Exports);
+        assert_eq!(early_depth_of(glass | 2, &target, true), EarlyDepth::Exports);
+        assert_eq!(early_depth_of(glass | 4, &target, true), EarlyDepth::Exports);
+        for kind in 17..=20 {
+            assert_eq!(early_depth_of(glass, &[el(16), el(kind)], true), EarlyDepth::Exports);
+        }
+        // The switch, per thread.
+        EARLY_DEPTH_FOR_TESTS.with(|c| c.set(Some(false)));
+        assert!(!early_depth());
+        EARLY_DEPTH_FOR_TESTS.with(|c| c.set(None));
+    }
+}
+
 /// Programs that take the paired form before any approximate one in every run, by
 /// DXBC digest, with what was measured of each. Unlike `VICTORY_PAIRS_FIRST` (every
 /// program an approximate form takes, which drew black blocks on the water on an RTX

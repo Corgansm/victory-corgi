@@ -85,6 +85,7 @@ fn build() -> [u8; 32] {
             "VICTORY_PAIRS_FIRST",
             "VICTORY_PAIRED_ONLY",
             "VICTORY_PAIRED_KNOWN",
+            "VICTORY_EARLY_DEPTH",
             "VICTORY_LEGACY_SHORT",
             "VICTORY_LEGACY_PLAIN",
         ] {
