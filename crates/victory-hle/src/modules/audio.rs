@@ -664,6 +664,73 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// How the XMA decoder's thread is scheduled (`VICTORY_XMA_PRIORITY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecoderPriority {
+    /// Windows' "Pro Audio" class (MMCSS) and the highest thread priority: `audio`, and
+    /// what it is when nothing is set.
+    Audio,
+    /// That thread priority, -2 to 2, without the class (0: the thread as Windows made it).
+    Level(i32),
+}
+
+/// `VICTORY_XMA_PRIORITY`, and the first switch this had, `VICTORY_AUDIO_PRIORITY=0` (the
+/// thread left alone), which still counts.
+fn decoder_priority(xma: Option<&str>, audio_off: bool) -> DecoderPriority {
+    if audio_off {
+        return DecoderPriority::Level(0);
+    }
+    match xma.map(str::trim) {
+        Some(v) if !v.eq_ignore_ascii_case("audio") => {
+            v.parse::<i32>().map_or(DecoderPriority::Audio, |p| DecoderPriority::Level(p.clamp(-2, 2)))
+        }
+        _ => DecoderPriority::Audio,
+    }
+}
+
+/// Puts the decoder's thread (the calling one) ahead of the layer's helper threads. Those
+/// run above normal priority, and on a processor of 8 cores without second threads they
+/// starved the decoder: a voice's output ring ran dry under a submission's load and the sound
+/// glitched, with frame generation and without (an i7-9700K with an RTX 2070 Super; gone with
+/// this, by ear, on that PC). In the prologue's cell on 16 cores it costs nothing that can be
+/// measured: 32.9 to 33.0 frames a second with it, 33.1 without.
+///
+/// From mlodyadrian's pull request 37 (KyleS98/VIctory-Neo), after the audio thread of
+/// Wallsy19/scorpion-emu (GPL-3.0). Upstream's fix for the same symptom is the plain priority
+/// (its `VICTORY_XMA_PRIORITY=<-2..2>`, 1 there): the numbers here are that.
+fn audio_thread_priority() {
+    let priority = decoder_priority(
+        std::env::var("VICTORY_XMA_PRIORITY").ok().as_deref(),
+        std::env::var_os("VICTORY_AUDIO_PRIORITY").is_some_and(|v| v == "0"),
+    );
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let (class, level) = match priority {
+            DecoderPriority::Level(0) => {
+                tracing::info!("XMA decoder: thread left as it is (VICTORY_XMA_PRIORITY)");
+                return;
+            }
+            DecoderPriority::Audio => (true, THREAD_PRIORITY_HIGHEST),
+            DecoderPriority::Level(p) => (false, p),
+        };
+        let mmcss = class && {
+            let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+            let mut index = 0u32;
+            // SAFETY: a NUL-terminated name and an index to write. The handle is never
+            // given back: the thread lives as long as the process does.
+            !unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) }.is_null()
+        };
+        // SAFETY: this thread's own priority.
+        let raised = unsafe { SetThreadPriority(GetCurrentThread(), level) } != 0;
+        tracing::info!(mmcss, level, raised, "XMA decoder: thread priority (VICTORY_XMA_PRIORITY=audio|<-2..2>)");
+    }
+    #[cfg(not(windows))]
+    let _ = priority;
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -673,6 +740,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    audio_thread_priority();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -934,6 +1002,20 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_decoders_priority_is_audio_unless_a_level_is_named() {
+        use super::{DecoderPriority, decoder_priority};
+        assert_eq!(decoder_priority(None, false), DecoderPriority::Audio);
+        assert_eq!(decoder_priority(Some("audio"), false), DecoderPriority::Audio);
+        assert_eq!(decoder_priority(Some(" 1 "), false), DecoderPriority::Level(1));
+        assert_eq!(decoder_priority(Some("9"), false), DecoderPriority::Level(2));
+        assert_eq!(decoder_priority(Some("0"), false), DecoderPriority::Level(0));
+        assert_eq!(decoder_priority(Some("loud"), false), DecoderPriority::Audio);
+        // (the pull request's own switch)
+        assert_eq!(decoder_priority(Some("audio"), true), DecoderPriority::Level(0));
+    }
+
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {
