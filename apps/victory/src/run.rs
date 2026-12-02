@@ -106,6 +106,12 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
+    // Said before the world's load runs into it: too little commit for the game (from VIctory-Neo,
+    // issue 38/42 there), and room asked for at the start so that a page file Windows manages grows.
+    #[cfg(windows)]
+    if let Some(line) = victory_hle::commit::said() {
+        println!("memory         {line}");
+    }
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -185,6 +191,8 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // (in every build: a stall the game would recover from is not ended as a crash)
+    quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -262,6 +270,54 @@ fn watch(base: usize, size: usize) {
         }
     });
 }
+
+// (Ported from VIctory-Neo b686df1, itself from trustno1-coder/VIctory-NVIDIA aee4c45a, by icdmkg2.)
+/// The title's watchdog thread ends the process when the title's heartbeat has not changed for 30
+/// one-second ticks: it writes `0x4D8BD421` to address 0 (`+0x23cf683`, an access violation that
+/// reads as a crash). Under this layer a stall that long is usually one the game gets through (the
+/// driver compiling the world's pipelines, a cold driver shader cache read under its lock, a
+/// hand-back of memory at the wrong moment). Bit 0 of the byte at `+0x71b6340` is the watchdog's
+/// quit flag: set, its thread leaves before it counts. Set here only where the image has the trap's
+/// bytes where they were found (checked on 2026-12-01: both the stock and the low-spec 1.0.2.1
+/// executables have them once, at `+0x23cf683`). Set again every half second, as the title may
+/// clear it while it starts. `VICTORY_TITLE_WATCHDOG=1`: the title's watchdog is left alone.
+#[cfg(windows)]
+fn quiet_title_watchdog(base: usize, size: usize) {
+    const TRAP: usize = 0x23cf683;
+    const TRAP_BYTES: [u8; 11] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x21, 0xd4, 0x8b, 0x4d];
+    const QUIT: usize = 0x71b6340;
+    if std::env::var_os("VICTORY_TITLE_WATCHDOG").is_some_and(|v| v == "1") {
+        return;
+    }
+    if TRAP + TRAP_BYTES.len() > size || QUIT >= size {
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above); code is readable.
+    let found = unsafe { std::slice::from_raw_parts((base + TRAP) as *const u8, TRAP_BYTES.len()) };
+    if found != TRAP_BYTES {
+        eprintln!("VIctory: the title's watchdog was not found where it is in the image this was made for: left alone");
+        return;
+    }
+    eprintln!(
+        "VIctory: the title's 30 s watchdog is told to quit, so a long stall is not ended as a crash at +0x23cf683 \
+         (VICTORY_TITLE_WATCHDOG=1: left alone)"
+    );
+    let flag = base + QUIT;
+    let started = std::thread::Builder::new().name("victory-watchdog-off".to_owned()).spawn(move || {
+        loop {
+            // SAFETY: a byte of the image's writable data (the flag the watchdog reads), checked above.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            byte.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+    if let Err(error) = started {
+        eprintln!("VIctory: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+#[cfg(not(windows))]
+fn quiet_title_watchdog(_: usize, _: usize) {}
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main

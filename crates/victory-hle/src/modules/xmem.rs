@@ -139,7 +139,7 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let mut allocate = || unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -154,9 +154,21 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    let mut at = allocate();
     if at.is_null() {
         let error = std::io::Error::last_os_error();
-        if kind & MEM_COMMIT != 0 {
+        // Commit refused: asked again while Windows may grow its page file (the title has no
+        // way on without this memory). From VIctory-Neo 58882c5.
+        let out_of_commit = kind & MEM_COMMIT != 0
+            && matches!(error.raw_os_error(), Some(e) if e == ERROR_COMMITMENT_LIMIT as i32 || e == 8 || e == 14);
+        if out_of_commit
+            && victory_gpu::commit::wait_for_commit(size, || {
+                at = allocate();
+                !at.is_null()
+            })
+        {
+            // (Came back: said by the wait.)
+        } else if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {
             tracing::warn!(

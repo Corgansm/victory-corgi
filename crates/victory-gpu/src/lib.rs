@@ -33,6 +33,8 @@ pub mod console;
 // LOCAL (port of fxceless #1189): Series S interface plane laid over the game (VICTORY_COMPOSE=1).
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+pub mod commit;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 // Our own blocks from a heap for each thread (VICTORY_OWN_HEAPS).
