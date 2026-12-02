@@ -26,6 +26,9 @@ mod bvh_flat;
 mod records;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+// One frame captured with RenderDoc, `VICTORY_RENDERDOC=<renderdoc.dll>` (from NVIctory).
+#[cfg(all(windows, feature = "diagnostics"))]
+mod renderdoc;
 // The in-game debugger, `VICTORY_DEBUGGER=<folder>` (from victory-corgi).
 #[cfg(all(windows, feature = "diagnostics"))]
 mod debugger;
