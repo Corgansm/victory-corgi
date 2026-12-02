@@ -43,7 +43,7 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -54,6 +54,13 @@ cbuffer Record : register(b0) {
     // run is left empty and costs nothing.
     uint has_count;
     uint count_offset;
+    // Dispatches only. Over 1: a program that runs this many console groups to a host group
+    // (`victory_shader::emit::pack_grid`): the record is written as the three dwords of the
+    // console's grid (X, Y, groups in all) and the host grid, 24 bytes (`dst_stride`) whatever
+    // the stride of the title's: root constants and a dispatch of a command signature.
+    uint pack;
+    // The bytes between the clamped records, `stride` but for a packed dispatch.
+    uint dst_stride;
 };
 ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
@@ -89,7 +96,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // and store nothing.
     bool active = id.x < eff_count;
     uint src_at = args_offset + id.x * stride;
-    uint dst_at = id.x * stride;
+    uint dst_at = id.x * dst_stride;
     uint cost = 0;
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
@@ -223,9 +230,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (over) {
             groups = uint3(0, 0, 0);
         }
-        dst_args.Store3(dst_at, groups);
-        for (uint off = 12; off < stride; off += 4) {
-            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+        if (kind == 2 && pack > 1) {
+            // (at most 2^20 groups in all, as above)
+            uint total = groups.x * groups.y * groups.z;
+            uint n = (total + pack - 1) / pack;
+            uint hx = min(n, 65535u);
+            uint hy = hx == 0 ? 1u : (n + hx - 1) / hx;
+            dst_args.Store3(dst_at, uint3(groups.x, groups.y, total));
+            dst_args.Store3(dst_at + 12, uint3(hx, hy, 1));
+        } else {
+            dst_args.Store3(dst_at, groups);
+            for (uint off = 12; off < stride; off += 4) {
+                dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+            }
         }
     }
 }
@@ -429,9 +446,38 @@ pub(crate) fn bound(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
-    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    bound_packed(list, src, count, spec, 0)
+}
+
+/// The bytes of a record the clamp writes for a dispatch of a program run `pack` console groups to
+/// a host group: the console's grid in three dwords, then the host's grid.
+pub(crate) const PACKED: u32 = 24;
+
+/// [`bound`] for a dispatch (`spec`'s kind 2) of a program that runs `pack` (over 1) console
+/// groups to a host group (`VICTORY_GROUP_PACK`): the records come out of 24 bytes ([`PACKED`]),
+/// three root constants (the console's grid X and Y and its groups in all) and the groups of the
+/// host's dispatch (`victory_shader::emit::pack_grid` as the clamp makes it), for a command
+/// signature of those two arguments. From ProjectLeonida/mandy (GPL-3.0).
+pub(crate) fn bound_packed(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    pack: u32,
+) -> Option<ID3D12Resource> {
+    let bytes = scratch_bytes(spec, src.1, count.map(|(_, off)| off), pack)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, count, spec, false, pack).then_some(dst)
+}
+
+/// The scratch bytes the clamp's records take: [`validate_layout`]'s, or the packed records'.
+fn scratch_bytes(spec: (u32, u32, u32), src_offset: u64, count_offset: Option<u64>, pack: u32) -> Option<u64> {
+    let bytes = validate_layout(spec, src_offset, count_offset)?;
+    if pack < 2 {
+        return Some(bytes);
+    }
+    // (a dispatch alone)
+    (spec.0 == 2).then(|| u64::from(PACKED) * u64::from(spec.2))
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -451,7 +497,7 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
+    clamp_into(list, c, &dst, budget, src, None, spec, true, 0).then_some(dst)
 }
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
@@ -467,9 +513,10 @@ fn clamp_into(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     ahead: bool,
+    pack: u32,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_packed(c, &list.list, (dst, before), budget, src, count, spec, ahead, pack);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -485,13 +532,31 @@ fn clamp_into(
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    to: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_packed(c, l, to, budget, src, count, spec, ahead, 0)
+}
+
+/// [`record_clamp_as`] for dispatches run `pack` console groups to a host group (over 1; see
+/// [`bound_packed`]).
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_packed(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    pack: u32,
 ) -> bool {
+    let pack = if kind == 2 && pack > 1 { pack } else { 0 };
     let Some(bytes) = validate_layout(
         (kind, stride, records),
         src_offset,
@@ -535,7 +600,17 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    let dst_stride = if pack > 1 { PACKED } else { stride };
+    let constants = [
+        kind,
+        stride,
+        records,
+        args_offset,
+        has_count | (u32::from(ahead) << 1),
+        count_offset,
+        pack,
+        dst_stride,
+    ];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -569,7 +644,7 @@ fn record_clamp_as(
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
@@ -3181,6 +3256,76 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             // (A mesh record that asks for nothing notes nothing.)
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+        }
+    }
+
+    /// A dispatch of a program run 4 console groups to a host group (`VICTORY_GROUP_PACK`): the
+    /// clamp of one execution and the batched pass write the same 24 bytes, the console's grid
+    /// (X, Y, groups in all) and the host's, which is `pack_grid` of the groups the plain clamp
+    /// lets run.
+    #[test]
+    fn warp_a_packed_dispatch_is_clamped_alike_alone_and_in_a_batch() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let grids: [[u32; 3]; 7] =
+            [[5, 3, 1], [7, 1, 2], [0, 4, 1], [1, 1, 1], [262_141, 1, 1], [300, 400, 2], [u32::MAX, 1, 1]];
+        let (src, src_ptr, src_gpu) = warp.shared_buffer(4096);
+        for (i, g) in grids.iter().enumerate() {
+            for (w, word) in g.iter().enumerate() {
+                // SAFETY: 7 records of 16 bytes in 4 KiB.
+                unsafe { src_ptr.cast::<u32>().add(i * 4 + w).write_volatile(*word) };
+            }
+        }
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(4096);
+        let dst = warp.default_uav(4096);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let read = |n: usize| -> Vec<u32> {
+            // SAFETY: the mapping holds more.
+            (0..n).map(|w| unsafe { back_ptr.cast::<u32>().add(w).read_volatile() }).collect()
+        };
+        for (i, grid) in grids.iter().enumerate() {
+            let offset = i as u64 * 16;
+            let mut seen = Vec::new();
+            // 0: plain, 1: packed alone, 2: packed in a batch
+            for how in 0..3 {
+                // SAFETY: mapped buffers; nothing runs.
+                unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
+                match how {
+                    0 | 1 => assert!(record_clamp_packed(
+                        &warp.clamp,
+                        &warp.list,
+                        (&dst, D3D12_RESOURCE_STATE_COMMON),
+                        budget_gpu,
+                        (&src, offset),
+                        None,
+                        (2, 16, 1),
+                        false,
+                        if how == 1 { 4 } else { 0 },
+                    )),
+                    _ => {
+                        batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, src_gpu, src_gpu, src_gpu], table_gpu);
+                        // SAFETY: the mapped table; the list has not run.
+                        let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+                        assert_eq!(table.place_packed(1, offset, 2, 4), Some(0));
+                    }
+                }
+                // SAFETY: an open list; the records are readable as arguments.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(PACKED));
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                warp.submit_and_wait();
+                seen.push(read(if how == 0 { 3 } else { 6 }));
+            }
+            let g = [seen[0][0], seen[0][1], seen[0][2]];
+            let (host, words) = victory_shader::emit::pack_grid(g, 4);
+            let want: Vec<u32> = words.into_iter().chain(host).collect();
+            assert_eq!(seen[1], want, "packed alone, record {i} {grid:?} (clamped to {g:?})");
+            assert_eq!(seen[2], want, "packed in a batch, record {i} {grid:?} (clamped to {g:?})");
         }
     }
 
