@@ -98,6 +98,14 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // And every `VICTORY_*` switch the translator's own source reads
+        // (`victory-shader`'s build script finds them): the list above
+        // missed `VICTORY_GROUP_PACK`, `VICTORY_PACK_BARRIERS`,
+        // `VICTORY_WATERFALL_SHAPE`, `VICTORY_HOST_FLOAT`, so a run with
+        // one of them set was served the translations made without it.
+        // (The host is made by now, `probe_view_limit` above: the host
+        // facts in it are the device's.)
+        bytes.extend_from_slice(&victory_shader::emit::translation_fingerprint());
         bytes
     });
     let mut hash = blake3::Hasher::new();
