@@ -236,15 +236,29 @@ fn gpu_read_only_parts(start: u64, end: u64) -> Vec<(u64, u64)> {
 }
 
 /// Whether shader writes declared over GPU read-only title memory are left out of the copy-back
-/// (`VICTORY_GPU_READ_ONLY_NO_BACK`, on unless `0`; `VICTORY_AB` switches it by turns): the console
+/// (`VICTORY_GPU_READ_ONLY_NO_BACK=1`; off by default; `VICTORY_AB` switches it by turns): the console
 /// cannot have a shader write there, so those bytes are not kept, compared, fetched or landed.
 /// Leonida, standing at the waterside (RTX 4060 Ti): 1,340 MB a frame were declared written there (the
 /// views bound for unordered access reach over the 32-bit heap's read-only parts), and in turns of 3 s
 /// the frame was 0.76 +-0.72 ms shorter with them left out. What it risks: the title changing a part's
 /// protection later (`VirtualProtect` may change the GPU bits; nothing here sees it), after which
 /// writes there would not come back.
+///
+/// Here (RTX 3080 Ti, 1440p to 4K with DLSS, run 20261202-151809, turns of 6 s, 7 clean cycles of
+/// 8 phases): the frame's median +8.0 ms with it (mean +11.6, se 8.7; cycles from -13.6 to +58.8).
+/// Not the gain Leonida saw, and maybe a loss (the declared ranges are cut into more pieces for the
+/// card's compares): off until a run of its own says otherwise.
 fn gpu_ro_no_back() -> bool {
-    crate::toggled!("VICTORY_GPU_READ_ONLY_NO_BACK")
+    const SWITCH: &str = "VICTORY_GPU_READ_ONLY_NO_BACK";
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit(SWITCH)) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(SWITCH).is_some_and(|v| v == "1"))
 }
 
 /// For the memory line: the bytes declared written in GPU read-only title memory since the last one.
@@ -256,7 +270,7 @@ pub(crate) fn gpu_read_only_line() {
     let regions = GPU_READ_ONLY.read().unwrap_or_else(|e| e.into_inner()).len();
     tracing::info!(
         "shader writes declared over GPU read-only title memory since the last memory line: {} MB, {} MB of it left out \
-         of the copy-back ({regions} regions; VICTORY_GPU_READ_ONLY_NO_BACK=0: kept, as before)",
+         of the copy-back ({regions} regions; VICTORY_GPU_READ_ONLY_NO_BACK=1 leaves them out)",
         declared >> 20,
         left >> 20
     );
