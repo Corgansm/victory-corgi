@@ -120,6 +120,14 @@ pub(crate) struct Placed {
 pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
     let at = start & !(K64 as u64 - 1);
     let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    // Title memory in a driver heap of ours (`VICTORY_INPLACE_DRIVER`): the
+    // buffer goes in that heap, at its place there; nothing is opened.
+    if let Some((heap, offset)) = driver::part(at as usize, bytes as usize) {
+        let buffer = place_in(device, &heap, offset as u64, bytes, false).map_err(Some)?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+        return Ok(Placed { buffer, heap, gpu, bias: start - at });
+    }
     if !private_whole(at as usize, bytes as usize) {
         return Err(None);
     }
@@ -142,7 +150,9 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+    // (Memory in a driver heap is the card's to read already: opening locks
+    // nothing more, so the cap is not for it.)
+    if !driver::holds(start as usize, len as usize) && STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -209,6 +219,9 @@ fn say() {
         s[6],
         s[7]
     );
+    if driver::on() {
+        tracing::info!("title memory {}", driver::line());
+    }
 }
 
 /// What a heap is opened on.
@@ -251,9 +264,19 @@ fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 /// A buffer of `size` bytes at `offset` (a multiple of 64 KiB) of an
 /// opened heap, which shaders may read and write, in the common state.
 pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
-    let mut placed: Option<ID3D12Resource> = None;
     // The heap is cross-adapter shared, so the buffer must say so too.
-    let flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    place_in(device, heap, offset, size, true)
+}
+
+/// [`place`] in any heap of buffers: `cross` for an opened one (cross-adapter
+/// shared), not for a driver heap of ours.
+fn place_in(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64, cross: bool) -> windows::core::Result<ID3D12Resource> {
+    let mut placed: Option<ID3D12Resource> = None;
+    let flags = if cross {
+        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+    };
     // SAFETY: plain creation in a live heap.
     unsafe { device.CreatePlacedResource(heap, offset, &buffer_desc(size, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut placed)? };
     placed.ok_or_else(windows::core::Error::empty)
@@ -1345,9 +1368,470 @@ pub(crate) fn tick() {
     }
 }
 
+/// Title memory in heaps of the driver's own (ported from xcl-dev/xcl
+/// `hle/d3d12x/uma_driver.rs`, Kalmarv f2248f06, "coherent UMA windows in a
+/// driver heap at the title's address on NVIDIA").
+///
+/// XCL measured on an RTX 5070 Ti that the GPU loads from pages opened with
+/// `OpenExistingHeapFromAddress` 8-24x slower, and its atomics 13-22x
+/// slower, than from a heap the driver makes itself (`CUSTOM`, write-back,
+/// pool L0: the same PC memory with the same caching for the CPU); a
+/// captured frame took 172 ms of the card with its window in such a heap
+/// and 1,427 ms imported. That is the opening [`place_part`] made, and
+/// `VICTORY_INPLACE=1` here ran at 15.9 fps against 22.5 with copies.
+///
+/// So with `VICTORY_INPLACE_DRIVER=1` (and [`level`] 1 or 2) the title's
+/// committed graphics memory (`XMemVirtualAlloc` with the GPU's access, at
+/// an address of our choice in its range) is a driver heap from the start:
+/// the heap's CPU mapping is the title's memory, write-watched
+/// (`D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH`) as `xmem`'s own allocations are, and
+/// what is placed in place is placed in it. The driver picks where it maps
+/// a heap; XCL's way to have it land in the address range the title needs:
+/// a hole of the size is found there and let go, every other free stretch it
+/// would fit in is reserved for a moment, the heap is mapped (into the hole,
+/// the only place left), and the stretches are let go.
+///
+/// Unlike XCL there is no remap of memory the title already uses: the heap
+/// is made at the allocation, before the title has a pointer into it.
+pub(crate) mod driver {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// `VICTORY_INPLACE_DRIVER=1`, with [`level`] on: see the module.
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| level() >= 1 && std::env::var("VICTORY_INPLACE_DRIVER").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// The most title memory in driver heaps, in bytes (`VICTORY_INPLACE_DRIVER_MB`,
+    /// 6144): their pages stay in the PC's memory for good (the title asks
+    /// for some 5 GB of committed graphics memory).
+    fn most() -> usize {
+        static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_DRIVER_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(6144) << 20)
+    }
+
+    /// The least a heap is made for: each costs a walk of the address space.
+    const LEAST: usize = 1 << 20;
+
+    struct Region {
+        len: usize,
+        heap: ID3D12Heap,
+        /// A buffer over the whole heap, mapped for the CPU for good: the
+        /// mapping is the title's memory.
+        whole: ID3D12Resource,
+    }
+
+    /// Regions by address.
+    static REGIONS: std::sync::RwLock<BTreeMap<usize, Region>> = std::sync::RwLock::new(BTreeMap::new());
+    /// Bytes in them; then, since the start: made, refused by the host or
+    /// mapped out of the title's range, over [`most`].
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// One heap made at a time: the address space is held while it is.
+    static MAKING: Mutex<()> = Mutex::new(());
+
+    fn regions() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Region>> {
+        REGIONS.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The region that holds all of `[at, at + len)`: its address and length.
+    fn find(r: &BTreeMap<usize, Region>, at: usize, len: usize) -> Option<(usize, &Region)> {
+        let (&base, region) = r.range(..=at).next_back()?;
+        (at.saturating_add(len.max(1)) <= base + region.len).then_some((base, region))
+    }
+
+    /// Whether `[at, at + len)` lies in a driver heap of ours.
+    pub(crate) fn holds(at: usize, len: usize) -> bool {
+        COUNTS[0].load(Ordering::Relaxed) != 0 && find(&regions(), at, len).is_some()
+    }
+
+    /// The heap that holds `[at, at + len)`, and `at`'s offset in it.
+    pub(crate) fn part(at: usize, len: usize) -> Option<(ID3D12Heap, usize)> {
+        if COUNTS[0].load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let r = regions();
+        let (base, region) = find(&r, at, len)?;
+        Some((region.heap.clone(), at - base))
+    }
+
+    /// `size` bytes of title memory, committed, read-write and write-watched,
+    /// at an address in `[lowest, highest]` on `align` (0: 64 KiB), as a
+    /// driver heap; `None` leaves the caller to allocate as before.
+    pub(crate) fn allocate(size: usize, lowest: usize, highest: usize, align: usize) -> Option<usize> {
+        if !on() {
+            return None;
+        }
+        make_region(size, lowest, highest, align)
+    }
+
+    /// [`allocate`] whatever the switch says.
+    pub(super) fn make_region(size: usize, lowest: usize, highest: usize, align: usize) -> Option<usize> {
+        // (The hole is found on 2 MiB at least: a driver may map on large pages.)
+        let align = align.max(2 << 20);
+        if size < LEAST {
+            return None;
+        }
+        let size = size.next_multiple_of(K64);
+        if COUNTS[0].load(Ordering::Relaxed) as usize + size > most() {
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let host = crate::host::host()?;
+        let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+        let started = std::time::Instant::now();
+        // SAFETY: address-space reservations of our own, let go below; the
+        // heap and its buffer are made, mapped and checked before anyone
+        // has the address.
+        let made = unsafe {
+            let hole = hole(size, lowest, highest, align)?;
+            let held = hold_others(hole, size);
+            let made = make(&host.device, size);
+            let reservations = held.len();
+            let_go(held);
+            made.map(|m| (m, hole, reservations))
+        };
+        let ((heap, whole, at), hole, reservations) = match made {
+            Ok(made) => made,
+            Err(e) => {
+                if COUNTS[2].fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(size, error = %e, "title memory not made a driver heap (VICTORY_INPLACE_DRIVER): allocated as before");
+                }
+                return None;
+            }
+        };
+        // SAFETY: the mapping just made, `size` bytes.
+        let usable = at >= lowest && at.saturating_add(size - 1) <= highest && at % align == 0 && unsafe { watched(at, size) && guarded(at) };
+        if !usable {
+            // SAFETY: the buffer mapped above; nothing else has its address.
+            unsafe { whole.Unmap(0, None) };
+            drop((whole, heap));
+            if COUNTS[2].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    size,
+                    at = format_args!("{at:#x}"),
+                    hole = format_args!("{hole:#x}"),
+                    reservations,
+                    "title memory not made a driver heap (VICTORY_INPLACE_DRIVER): mapped outside the title's range, or not write-watched or guardable there; allocated as before"
+                );
+            }
+            return None;
+        }
+        // SAFETY: the mapping's pages; write watching starts clean.
+        unsafe { mem::ResetWriteWatch(at as *const c_void, size) };
+        REGIONS.write().unwrap_or_else(|e| e.into_inner()).insert(at, Region { len: size, heap, whole });
+        let now = COUNTS[0].fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+        COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            "title memory {at:#x}+{size:#x} ({} MB) is a driver heap (CUSTOM, write-back, L0, write-watched) mapped at its address; {} MB in such heaps; \
+             {reservations} reservations held meanwhile, {} ms (VICTORY_INPLACE_DRIVER)",
+            size >> 20,
+            now >> 20,
+            started.elapsed().as_millis()
+        );
+        Some(at)
+    }
+
+    /// The title releases the region at `at`: what is in place there is let
+    /// go, then the heap (its pages go with the last list or slot that
+    /// holds a buffer in it). `false` if `at` is no region's address.
+    pub(crate) fn release(at: usize) -> bool {
+        if COUNTS[0].load(Ordering::Relaxed) == 0 || !regions().contains_key(&at) {
+            return false;
+        }
+        let len = regions().get(&at).map_or(0, |r| r.len);
+        super::title_memory_freeing(at, len);
+        let Some(region) = REGIONS.write().unwrap_or_else(|e| e.into_inner()).remove(&at) else {
+            return false;
+        };
+        // SAFETY: our mapping; the title let go of the memory.
+        unsafe { region.whole.Unmap(0, None) };
+        COUNTS[0].fetch_sub(region.len as u64, Ordering::Relaxed);
+        tracing::info!("title memory {at:#x}+{:#x} released: its driver heap goes (VICTORY_INPLACE_DRIVER)", region.len);
+        true
+    }
+
+    /// The title decommits `[at, at + len)` of a region: a driver heap's
+    /// pages cannot go, so they are zeroed (what a commit after shows). `false`
+    /// if no region holds the range.
+    pub(crate) fn decommit(at: usize, len: usize) -> bool {
+        if !holds(at, len) {
+            return false;
+        }
+        // SAFETY: the range lies in a mapping of ours that the title owns.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+        true
+    }
+
+    /// The line of driver heaps, with the in-place one.
+    pub(crate) fn line() -> String {
+        let c: Vec<u64> = COUNTS.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        format!(
+            "in driver heaps (VICTORY_INPLACE_DRIVER): {} MB in {} made, {} refused or mapped out of range, {} over VICTORY_INPLACE_DRIVER_MB",
+            c[0] >> 20,
+            c[1],
+            c[2],
+            c[3]
+        )
+    }
+
+    /// An address of `size` free bytes in `[lowest, highest]`, found by
+    /// reserving it and let go again (the hole the heap is to land in).
+    unsafe fn hole(size: usize, lowest: usize, highest: usize, align: usize) -> Option<usize> {
+        let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: lowest as *mut c_void,
+            HighestEndingAddress: highest as *mut c_void,
+            Alignment: align,
+        };
+        let mut parameter: mem::MEM_EXTENDED_PARAMETER = unsafe { std::mem::zeroed() };
+        parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: a reservation of our own; the parameter outlives the call.
+        unsafe {
+            let at = mem::VirtualAlloc2(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                std::ptr::null(),
+                size,
+                mem::MEM_RESERVE,
+                mem::PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            );
+            if at.is_null() {
+                return None;
+            }
+            mem::VirtualFree(at, 0, mem::MEM_RELEASE);
+            Some(at as usize)
+        }
+    }
+
+    /// Reserves every free stretch outside `[hole, hole + len)` that `len`
+    /// would fit in, but a little at its start for small mappings of others
+    /// (XCL's `groom`: 256 MiB, or half the heap if less), so that the
+    /// driver's mapping of the heap can land only in the hole. What it
+    /// reserved, to give back with [`let_go`].
+    unsafe fn hold_others(hole: usize, len: usize) -> Vec<usize> {
+        let headroom = (256usize << 20).min(len / 2) & !(K64 - 1);
+        let (top, mut a, mut held) = (0x7FFF_FFFE_0000usize, K64, Vec::new());
+        while a < top {
+            // SAFETY: a query with a valid out pointer.
+            let mut m: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { mem::VirtualQuery(a as *const c_void, &mut m, size_of_val(&m)) } == 0 {
+                break;
+            }
+            let (base, end) = (m.BaseAddress as usize, (m.BaseAddress as usize + m.RegionSize).min(top));
+            a = end;
+            if m.State != mem::MEM_FREE || m.RegionSize < len {
+                continue;
+            }
+            let s = base.next_multiple_of(K64).saturating_add(headroom);
+            for (s, e) in [(s, end.min(hole)), (s.max(hole + len), end)] {
+                let mut s = s;
+                while s < e {
+                    let n = (e - s).min(1 << 40);
+                    // SAFETY: a reservation of free address space.
+                    let p = unsafe { mem::VirtualAlloc(s as *const c_void, n, mem::MEM_RESERVE, mem::PAGE_NOACCESS) };
+                    if !p.is_null() {
+                        held.push(p as usize);
+                    }
+                    s += n;
+                }
+            }
+        }
+        held
+    }
+
+    unsafe fn let_go(held: Vec<usize>) {
+        for p in held {
+            // SAFETY: reservations [`hold_others`] made.
+            unsafe { mem::VirtualFree(p as *mut c_void, 0, mem::MEM_RELEASE) };
+        }
+    }
+
+    /// A write-watched heap of `size` bytes in the PC's memory as the CPU
+    /// caches it, a buffer over all of it, and where the buffer is mapped.
+    unsafe fn make(device: &ID3D12Device, size: usize) -> windows::core::Result<(ID3D12Heap, ID3D12Resource, usize)> {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: size as u64,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            Alignment: K64 as u64,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation with a valid description.
+        unsafe { device.CreateHeap(&desc, &mut heap)? };
+        let heap = heap.ok_or_else(windows::core::Error::empty)?;
+        let whole = place_in(device, &heap, 0, size as u64, false)?;
+        let mut p: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a buffer in a CPU-visible heap; nothing read yet.
+        unsafe { whole.Map(0, Some(&D3D12_RANGE::default()), Some(&mut p))? };
+        Ok((heap, whole, p as usize))
+    }
+
+    /// Whether write watching reads `[at, at + size)` (the GPU side finds the
+    /// title's writes by it).
+    unsafe fn watched(at: usize, size: usize) -> bool {
+        let (mut one, mut n, mut page) = ([std::ptr::null_mut::<c_void>(); 1], 1usize, 0u32);
+        // SAFETY: valid out pointers.
+        unsafe { mem::GetWriteWatch(0, at as *const c_void, size, one.as_mut_ptr(), &mut n, &mut page) == 0 }
+    }
+
+    /// Whether the mapping's protection can change (the GPU side guards title
+    /// memory read-only to find writes, `crate::watch`); left read-write.
+    unsafe fn guarded(at: usize) -> bool {
+        let mut old = 0;
+        // SAFETY: the first page of a mapping of ours.
+        unsafe {
+            let read_only = mem::VirtualProtect(at as *const c_void, 4096, mem::PAGE_READONLY, &mut old) != 0;
+            let back = mem::VirtualProtect(at as *const c_void, 4096, mem::PAGE_READWRITE, &mut old) != 0;
+            read_only && back
+        }
+    }
+}
+
+/// `xmem`'s calls for title memory in driver heaps ([`driver`]).
+pub fn title_memory_driver_allocate(size: usize, lowest: usize, highest: usize, align: usize) -> Option<usize> {
+    driver::allocate(size, lowest, highest, align)
+}
+
+/// Whether `[at, at + len)` lies in a driver heap of ours ([`driver`]): the
+/// title's `VirtualAlloc` over it changes nothing (its pages are committed).
+pub fn title_memory_driver_holds(at: usize, len: usize) -> bool {
+    driver::holds(at, len)
+}
+
+/// The title releases memory at `at`: `true` if it was a driver heap, now gone.
+pub fn title_memory_driver_release(at: usize) -> bool {
+    driver::release(at)
+}
+
+/// The title decommits `[at, at + len)`: `true` if it lies in a driver heap
+/// (zeroed instead).
+pub fn title_memory_driver_decommit(at: usize, len: usize) -> bool {
+    driver::decommit(at, len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Title memory as a driver heap ([`driver`]): mapped in the range the
+    /// title asks for, write-watched, guardable; what the CPU writes there the
+    /// card reads through a buffer placed in place, and the reverse; a
+    /// decommit zeroes, a release lets it go.
+    #[test]
+    #[ignore = "on the hardware device"]
+    fn a_driver_heap_is_title_memory_in_the_titles_range() {
+        const SIZE: usize = 64 << 20;
+        let host = crate::host::host().expect("a host device");
+        let (lowest, highest) = (1usize << 32, (1usize << 40) - 1);
+        let at = driver::make_region(SIZE, lowest, highest, 0).expect("a driver heap in the range");
+        assert!(at >= lowest && at + SIZE - 1 <= highest, "{at:#x}");
+        assert!(driver::holds(at + 4096, 8192));
+        // SAFETY (the test): the region's own pages.
+        unsafe {
+            let bytes: Vec<u8> = (0..8192u32).map(|i| (i * 7 + 3) as u8).collect();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), (at + 3 * K64 + 4096) as *mut u8, bytes.len());
+            let (mut found, mut count, mut granularity) = ([0usize; 16], 16usize, 0u32);
+            assert_eq!(mem::GetWriteWatch(0, at as *const c_void, SIZE, found.as_mut_ptr().cast(), &mut count, &mut granularity), 0);
+            assert!(count >= 1 && found[..count].contains(&(at + 3 * K64 + 4096)), "write watching saw {:x?}", &found[..count]);
+            let placed = place_part(&host.device, (at + 3 * K64 + 4096) as u64, 8192).expect("a buffer in the driver heap");
+            let mut rig = Rig::new(&host.device).expect("a rig");
+            let got = rig.fetch(&placed.buffer, placed.bias, 8192).expect("fetched");
+            assert_eq!(got, bytes, "the card reads what the CPU wrote");
+            let new: Vec<u8> = (0..4096u32).map(|i| (i ^ 0x5a) as u8).collect();
+            rig.store(&placed.buffer, placed.bias, &new).expect("stored");
+            assert_eq!(std::slice::from_raw_parts((at + 3 * K64 + 4096) as *const u8, 4096), &new[..], "the CPU reads what the card wrote");
+            drop(placed);
+            assert!(driver::decommit(at + 3 * K64, K64));
+            assert!(std::slice::from_raw_parts((at + 3 * K64) as *const u8, K64).iter().all(|&b| b == 0));
+        }
+        assert!(driver::release(at));
+        assert!(!driver::holds(at, 1));
+    }
+
+    /// What the card's shaders read from PC memory opened in place
+    /// (`OpenExistingHeapFromAddress1`), from a driver heap ([`driver`]) and
+    /// from its own memory: GB/s, best of five over 64 MiB. A timing, not
+    /// run by default: `cargo test -p victory-gpu --features diagnostics --
+    /// --ignored --nocapture driver_heap_read_times`.
+    #[test]
+    #[ignore = "a timing on the hardware device"]
+    fn driver_heap_read_times() {
+        const SIZE: usize = 64 << 20;
+        const SOURCE: &str = "#define RS \"UAV(u0), UAV(u1)\"\nRWByteAddressBuffer b : register(u0);\nRWByteAddressBuffer o : register(u1);\n[RootSignature(RS)]\n[numthreads(256, 1, 1)]\nvoid main(uint3 t : SV_DispatchThreadID) { uint4 v = b.Load4((t.y * 65536 * 256 + t.x) * 16); o.Store((t.x & 4095) * 4, v.x ^ v.y ^ v.z ^ v.w); }\n";
+        let host = crate::host::host().expect("a host device");
+        let device = &host.device;
+        let mut rig = Rig::new(device).expect("a rig");
+        // SAFETY (the test): objects of our own; the shader reads SIZE bytes from each source.
+        unsafe {
+            let mut code: Option<ID3DBlob> = None;
+            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("read"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None).expect("compiled");
+            let code = code.unwrap();
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).expect("root");
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })
+                .expect("pipeline");
+            let out = rig.committed(D3D12_HEAP_TYPE_DEFAULT, 16384, D3D12_RESOURCE_STATE_COMMON).expect("out");
+            let mut out_desc = out.GetDesc();
+            out_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            let mut out2: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &out_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut out2)
+                .expect("out buffer");
+            let out = out2.unwrap();
+            let groups = (SIZE / 16 / 256) as u32;
+            let mut time = |gpu: u64| -> f64 {
+                let mut best = f64::MAX;
+                for _ in 0..5 {
+                    let began = std::time::Instant::now();
+                    rig.run(|list| {
+                        list.SetComputeRootSignature(&root);
+                        list.SetPipelineState(&pso);
+                        list.SetComputeRootUnorderedAccessView(0, gpu);
+                        list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                        list.Dispatch(groups.min(65535), groups.div_ceil(65535), 1);
+                    })
+                    .expect("ran");
+                    best = best.min(began.elapsed().as_secs_f64());
+                }
+                SIZE as f64 / best / 1e9
+            };
+            // Opened in place.
+            let base = mem::VirtualAlloc(std::ptr::null(), SIZE, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE);
+            std::ptr::write_bytes(base.cast::<u8>(), 1, SIZE);
+            let opened = place_part(device, base as u64, SIZE as u64).expect("opened");
+            let imported = time(opened.gpu);
+            drop(opened);
+            mem::VirtualFree(base, 0, mem::MEM_RELEASE);
+            // A driver heap.
+            let at = driver::make_region(SIZE, 1 << 32, (1 << 40) - 1, 0).expect("a driver heap");
+            std::ptr::write_bytes(at as *mut u8, 1, SIZE);
+            let placed = place_part(device, at as u64, SIZE as u64).expect("placed");
+            let heap = time(placed.gpu);
+            drop(placed);
+            driver::release(at);
+            // The card's own.
+            let mut card_desc = buffer_desc(SIZE as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            card_desc.Width = SIZE as u64;
+            let mut card: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &card_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut card)
+                .expect("card buffer");
+            let own = time(card.unwrap().GetGPUVirtualAddress());
+            println!("shader reads, GB/s over 64 MiB (best of 5, with the submission): opened in place {imported:.1}, driver heap {heap:.1}, the card's own memory {own:.1}");
+        }
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over

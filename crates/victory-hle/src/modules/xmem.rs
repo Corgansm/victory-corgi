@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESET, MEM_RESET_UNDO,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -102,6 +102,12 @@ pub extern "system" fn XMemVirtualAlloc(
         },
     };
     let asked = protect;
+    // A commit inside title memory that is a driver heap of the GPU side's
+    // (`VICTORY_INPLACE_DRIVER`): its pages are committed for good.
+    if !base.is_null() && kind & MEM_COMMIT != 0 && victory_gpu::title_memory_driver_holds(base as usize, size) {
+        victory_gpu::title_memory_allocated(base as usize, size);
+        return base;
+    }
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
         p => p,
@@ -154,7 +160,19 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
-    let mut at = allocate();
+    // Committed graphics memory at an address of our choice, read-write: a
+    // heap of the driver's own when the GPU side asks for it
+    // (`VICTORY_INPLACE_DRIVER`, from xcl-dev/xcl): the card reads such a heap
+    // many times faster than memory of ours it opens. `None`: as before.
+    let driver = constrained
+        && kind & MEM_COMMIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && protect == PAGE_READWRITE
+        && asked & GPU_ACCESS & !0x800 != 0;
+    let mut at = match driver.then(|| victory_gpu::title_memory_driver_allocate(size, lowest, highest, requirements.Alignment)).flatten() {
+        Some(at) => at as *mut c_void,
+        None => allocate(),
+    };
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         // Commit refused: asked again while Windows may grow its page file (the title has no
@@ -1927,6 +1945,14 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    // A driver heap of the GPU side's (`VICTORY_INPLACE_DRIVER`) goes as a
+    // whole; its pages cannot be decommitted, so they are zeroed.
+    if kind & MEM_RELEASE != 0 && size == 0 && victory_gpu::title_memory_driver_release(address as usize) {
+        return 1;
+    }
+    if kind & MEM_DECOMMIT != 0 && size != 0 && victory_gpu::title_memory_driver_decommit(address as usize, size) {
+        return 1;
+    }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
 }
@@ -1945,6 +1971,11 @@ extern "system" fn title_virtual_alloc(address: *mut c_void, size: usize, kind: 
     let over = !address.is_null() && size != 0 && kind & (MEM_COMMIT | MEM_RESET | MEM_RESET_UNDO) != 0;
     if over {
         victory_gpu::title_memory_allocated(address as usize, size);
+        // (A driver heap's pages are committed, and keep their bytes:
+        // `VICTORY_INPLACE_DRIVER`.)
+        if victory_gpu::title_memory_driver_holds(address as usize, size) {
+            return address;
+        }
     }
     // SAFETY: the title's own arguments.
     let at = unsafe { VirtualAlloc(address, size, kind, protect) };

@@ -148,6 +148,10 @@ pub fn frame_phase() -> u32 {
 }
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(windows)]
+pub use inplace::{
+    title_memory_driver_allocate, title_memory_driver_decommit, title_memory_driver_holds, title_memory_driver_release,
+};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use inplace::set_shown_query;
 #[cfg(windows)]
